@@ -18,7 +18,7 @@ import org.littletonrobotics.junction.Logger;
  *
  * 仅占用机械臂与全组滚轮子系统，不占用底盘。低位（Pivot < 15°）采用带滞回的 Brake 保持防止伸缩臂顶出；
  * 缩臂超时若仍处于真实伸出态（> 0.20m）直接停机报故障，绝不带长臂强掰 Pivot；
- * Pivot 堵转超 0.6s 或收臂超时未到位时立即停机切断输出。
+ * Pivot 堵转超 0.6s 立即停机保护电机；收臂超时若未堵转且在线则保持闭环维持 60°（由 Pivot 后台守卫防卡死），绝不半空断力砸臂。
  */
 public class StowArmCommand extends Command {
   public enum State {
@@ -142,10 +142,11 @@ public class StowArmCommand extends Command {
           state = State.DONE;
         } else if ((now - stateEnteredTimeSec) >= stowArmTimeoutSec) {
           stowArmTimedOut = true;
-          if (!pivot.atAngle(
-              ScoreCoralCommandConstants.STOW_PIVOT_DEGREES,
-              ScoreCoralCommandConstants.STOW_PIVOT_TOLERANCE_DEG)) {
-            pivot.stop();
+          pivot.handleMotionTimeout(ScoreCoralCommandConstants.STOW_PIVOT_DEGREES);
+          if (!wrist.isWithinAngleBand(
+              ScoreCoralCommandConstants.STOW_WRIST_MIN_DEGREES,
+              ScoreCoralCommandConstants.STOW_WRIST_MAX_DEGREES)) {
+            wrist.handleMotionTimeout();
           }
           state = State.DONE;
         }
@@ -199,22 +200,18 @@ public class StowArmCommand extends Command {
   }
 
   private void captureRetractHoldAngles() {
-    retractHoldPivotDeg = pivot.isConnected() ? pivot.getAngleDegrees() : Double.NaN;
-    retractHoldWristDeg = wrist.isConnected() ? wrist.getAngleDegrees() : Double.NaN;
+    retractHoldPivotDeg = pivot.hasValidPositionFeedback() ? pivot.getAngleDegrees() : Double.NaN;
+    retractHoldWristDeg = wrist.hasValidPositionFeedback() ? wrist.getAngleDegrees() : Double.NaN;
   }
 
   private void commandRetractExtensionOnly() {
-    if (extension.hasValidPositionFeedback()) {
-      extension.retract();
-    } else {
-      extension.stop();
-    }
-    if (!Double.isNaN(retractHoldPivotDeg) && pivot.isConnected()) {
+    extension.holdRetracted(pivot.hasValidPositionFeedback(), pivot.getAngleDegrees());
+    if (!Double.isNaN(retractHoldPivotDeg) && pivot.hasValidPositionFeedback()) {
       pivot.setAngle(retractHoldPivotDeg);
     } else {
       pivot.stop();
     }
-    if (!Double.isNaN(retractHoldWristDeg) && wrist.isConnected()) {
+    if (!Double.isNaN(retractHoldWristDeg) && wrist.hasValidPositionFeedback()) {
       wrist.setAngle(retractHoldWristDeg);
     } else {
       wrist.stop();
@@ -222,9 +219,16 @@ public class StowArmCommand extends Command {
   }
 
   private void commandStowArmPose() {
-    extension.holdRetracted(pivot.getAngleDegrees());
-    pivot.setAngle(ScoreCoralCommandConstants.STOW_PIVOT_DEGREES);
-    if (pivot.getAngleDegrees() >= ScoreCoralCommandConstants.SAFE_WRIST_MOVE_MIN_PIVOT_DEGREES) {
+    extension.holdRetracted(pivot.hasValidPositionFeedback(), pivot.getAngleDegrees());
+    if (pivot.hasValidPositionFeedback()) {
+      pivot.setAngle(ScoreCoralCommandConstants.STOW_PIVOT_DEGREES);
+    } else {
+      pivot.stop();
+    }
+    if (!wrist.hasValidPositionFeedback()) {
+      wrist.stop();
+    } else if (pivot.hasValidPositionFeedback()
+        && pivot.getAngleDegrees() >= ScoreCoralCommandConstants.SAFE_WRIST_MOVE_MIN_PIVOT_DEGREES) {
       wrist.setAngle(ScoreCoralCommandConstants.STOW_WRIST_DEGREES);
     }
   }

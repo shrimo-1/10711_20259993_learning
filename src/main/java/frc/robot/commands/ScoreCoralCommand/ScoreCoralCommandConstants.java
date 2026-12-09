@@ -73,13 +73,13 @@ public final class ScoreCoralCommandConstants {
   /** 前置缩臂与前置转臂阶段超时上限（秒），卡阻或断连时及时停机退出，绝不跳过安全联锁。 */
   public static final double RETRACT_FOR_PIVOT_TIMEOUT_SEC = 2.5;
 
-  public static final double PIVOT_BEFORE_EXTEND_TIMEOUT_SEC = 2.5;
+  public static final double PIVOT_BEFORE_EXTEND_TIMEOUT_SEC = 3.5;
 
   /** STOW_EXTENSION 阶段最长等待时长（秒），零点微偏可放行收臂，真实长臂卡阻则停机报故障。 */
   public static final double STOW_EXTENSION_TIMEOUT_SEC = 2.5;
 
-  /** STOW_ARM 阶段最长等待时长（秒），需覆盖初测限速下 L2_BACK(135°) -> STOW(60°) 的收回时间。 */
-  public static final double STOW_ARM_TIMEOUT_SEC = 2.8;
+  /** STOW_ARM 阶段最长等待时长（秒），留足 1/2 速 S-curve 归位时间，超时不堵转时保持闭环不泄力。 */
+  public static final double STOW_ARM_TIMEOUT_SEC = 3.5;
 
   /** 自动模式到位后持续吐球的时长（秒，与 AutoScoreCoralCommand 共用，配合 ±5.5V 吐球电压）。 */
   public static final double AUTO_EJECT_DURATION_SEC = 0.35;

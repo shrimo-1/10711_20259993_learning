@@ -31,7 +31,6 @@ import edu.wpi.first.wpilibj2.command.sysid.SysIdRoutine;
 import frc.robot.generated.TunerConstants;
 import frc.robot.generated.TunerConstants.TunerSwerveDrivetrain;
 import frc.robot.lib.simulation.MapleSimSwerveDrivetrain;
-import java.util.Optional;
 import java.util.function.Supplier;
 
 /**
@@ -50,11 +49,23 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
     }
 
     /**
-     * 按 WPILib FPGA 时间戳（秒）采样该曝光时刻的历史机器人位姿，
-     * 供视觉目标投影消除 tl + cl 延迟导致的运动拖偏。
+     * 将当前车头方向设为操作手摇杆的正前方（OperatorPerspective）。
+     * 与 seedFieldCentric() 不同，该方法只改变摇杆前推参考方向，不篡改底盘的 BlueAlliance 全局 Pose2d，
+     * 避免破坏已对齐 .fmap 的 MegaTag2 全场定位坐标系。
+     * 该自定义偏置在联盟切换或视觉地图重锚时自动失效并恢复联盟默认视角。
      */
-    public Optional<Pose2d> samplePoseAtFpgaTimestamp(double fpgaTimestampSec) {
-        return samplePoseAt(Utils.fpgaToCurrentTime(fpgaTimestampSec));
+    public void setCurrentHeadingAsOperatorForward() {
+        setOperatorPerspectiveForward(getPose().getRotation());
+        m_hasAppliedOperatorPerspective = true;
+        m_hasCustomOperatorPerspective = true;
+        DriverStation.getAlliance().ifPresent(alliance -> m_lastAppliedAlliance = alliance);
+    }
+
+    /** 清除 POV Up 自定义操作手视角（在视觉地图重锚或联盟变化时恢复联盟默认方向）。 */
+    public void clearCustomOperatorPerspective() {
+        m_hasCustomOperatorPerspective = false;
+        m_hasAppliedOperatorPerspective = false;
+        applyAllianceOperatorPerspectiveIfAvailable();
     }
 
     public void resetOdometry(Pose2d pose) {
@@ -80,6 +91,8 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
     private static final Rotation2d kRedAlliancePerspectiveRotation = Rotation2d.k180deg;
     /* Keep track if we've ever applied the operator perspective before or not */
     private boolean m_hasAppliedOperatorPerspective = false;
+    private boolean m_hasCustomOperatorPerspective = false;
+    private Alliance m_lastAppliedAlliance = null;
 
     /** Swerve request to apply during robot-centric path following */
     private final SwerveRequest.ApplyRobotSpeeds m_pathApplyRobotSpeeds = new SwerveRequest.ApplyRobotSpeeds();
@@ -278,15 +291,49 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
 
     @Override
     public void periodic() {
-        if (!m_hasAppliedOperatorPerspective || DriverStation.isDisabled()) {
-            DriverStation.getAlliance().ifPresent(allianceColor -> {
-                setOperatorPerspectiveForward(
-                        allianceColor == Alliance.Red
-                                ? kRedAlliancePerspectiveRotation
-                                : kBlueAlliancePerspectiveRotation);
+        DriverStation.getAlliance().ifPresent(allianceColor -> {
+            if (shouldApplyAllianceDefaultPerspective(
+                    allianceColor,
+                    m_lastAppliedAlliance,
+                    m_hasAppliedOperatorPerspective,
+                    m_hasCustomOperatorPerspective,
+                    DriverStation.isDisabled())) {
+                m_hasCustomOperatorPerspective = false;
+                setOperatorPerspectiveForward(getDefaultPerspectiveForAlliance(allianceColor));
                 m_hasAppliedOperatorPerspective = true;
-            });
+                m_lastAppliedAlliance = allianceColor;
+            }
+        });
+    }
+
+    private void applyAllianceOperatorPerspectiveIfAvailable() {
+        DriverStation.getAlliance().ifPresent(allianceColor -> {
+            setOperatorPerspectiveForward(getDefaultPerspectiveForAlliance(allianceColor));
+            m_hasAppliedOperatorPerspective = true;
+            m_lastAppliedAlliance = allianceColor;
+        });
+    }
+
+    public static Rotation2d getDefaultPerspectiveForAlliance(Alliance allianceColor) {
+        return allianceColor == Alliance.Red
+                ? kRedAlliancePerspectiveRotation
+                : kBlueAlliancePerspectiveRotation;
+    }
+
+    /** 判断本周期是否应恢复联盟默认操作手视角（联盟发生变化时自动覆盖旧的 POV Up 自定义方向）。 */
+    public static boolean shouldApplyAllianceDefaultPerspective(
+            Alliance currentAlliance,
+            Alliance lastAppliedAlliance,
+            boolean hasApplied,
+            boolean hasCustomPerspective,
+            boolean isDisabled) {
+        if (currentAlliance == null) {
+            return false;
         }
+        if (lastAppliedAlliance != null && lastAppliedAlliance != currentAlliance) {
+            return true;
+        }
+        return !hasCustomPerspective && (!hasApplied || isDisabled);
     }
 
     private MapleSimSwerveDrivetrain mapleSimSwerveDrivetrain = null;

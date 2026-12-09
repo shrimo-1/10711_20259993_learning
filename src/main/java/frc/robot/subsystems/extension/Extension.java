@@ -41,12 +41,16 @@ public class Extension extends MotorSubsystem {
   }
 
   /**
-   * 结合主臂角度带滞回地安全保持缩回：
+   * 结合主臂反馈有效性与角度带滞回地安全保持缩回：
    * 位置反馈失联时直接 Brake 停机；未缩回安全区时立即闭环回拉；
-   * 已缩回安全区且主臂低于进入角（15°）时切换 Brake 锁刹，防止固定 +7.8A 重力前馈把水平伸缩臂顶出；
-   * 主臂抬过退出角（20°）后恢复闭环锁零。
+   * 已缩回安全区且主臂反馈失效或低于进入角（15°）时切换 Brake 锁刹，防止固定 +7.8A 重力前馈把水平伸缩臂顶出；
+   * 主臂反馈有效且抬过退出角（20°）后恢复闭环锁零。
    */
   public void holdRetracted(double pivotAngleDegrees) {
+    holdRetracted(true, pivotAngleDegrees);
+  }
+
+  public void holdRetracted(boolean pivotFeedbackValid, double pivotAngleDegrees) {
     if (!hasValidPositionFeedback()) {
       lowPivotHoldStopped = false;
       stop();
@@ -55,6 +59,11 @@ public class Extension extends MotorSubsystem {
     if (!isSafeToPivot()) {
       lowPivotHoldStopped = false;
       retract();
+      return;
+    }
+    if (!pivotFeedbackValid) {
+      lowPivotHoldStopped = true;
+      stop();
       return;
     }
     if (pivotAngleDegrees < ExtensionConstants.LOW_PIVOT_HOLD_STOP_ENTER_DEG) {
@@ -79,8 +88,9 @@ public class Extension extends MotorSubsystem {
     return getPositionRot() / ExtensionConstants.ROTATIONS_PER_METER;
   }
 
+  @Override
   public boolean hasValidPositionFeedback() {
-    return isConnected() && Double.isFinite(getMeters());
+    return super.hasValidPositionFeedback() && Double.isFinite(getMeters());
   }
 
   public boolean atMeters(double targetMeters) {

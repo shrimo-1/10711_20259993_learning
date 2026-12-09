@@ -47,8 +47,17 @@ public class MotorSubsystem extends SubsystemBase {
     return inputs.connected;
   }
 
+  /** 本周期是否收到有效且有限的位置反馈（不含告警去抖延迟，供安全联锁每拍判定）。 */
+  public boolean hasValidPositionFeedback() {
+    return inputs.positionValid && Double.isFinite(inputs.positionRad);
+  }
+
   public boolean areAllFollowersConnected() {
     return inputs.allFollowersConnected;
+  }
+
+  public boolean isPositionClosedLoop() {
+    return inputs.controlMode == MotorIO.ControlMode.POSITION;
   }
 
   public double getPositionRot() {

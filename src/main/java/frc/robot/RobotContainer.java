@@ -16,7 +16,6 @@ import edu.wpi.first.wpilibj2.command.Command;
 import edu.wpi.first.wpilibj2.command.CommandScheduler;
 import edu.wpi.first.wpilibj2.command.Commands;
 import edu.wpi.first.wpilibj2.command.button.CommandXboxController;
-import frc.robot.commands.AlignToCoralCommand.AlignToCoralCommand;
 import frc.robot.commands.AutoScoreCoralCommand.AutoScoreCoralCommand;
 import frc.robot.commands.AutoScoreCoralCommand.AutoScoreCoralCommandConstants;
 import frc.robot.commands.AutoScoreCoralCommand.AutoScoreCoralCommandConstants.BranchSide;
@@ -46,9 +45,9 @@ import org.littletonrobotics.junction.networktables.LoggedDashboardChooser;
  *
  * 手柄按键总览（Xbox Controller 0）：
  * - 左摇杆 / 右摇杆 X：场坐标底盘平移 / 旋转
- * - POV Up：将当前车头方向校准为操作手正前方（红蓝联盟自动适配，全自动对准期间屏蔽防误触）
+ * - POV Up：将当前车头方向设为操作手摇杆正前方（只改摇杆视角，不篡改 MegaTag2 地图坐标系，全自动期间屏蔽）
  * - POV Left / POV Right：切换全自动放球预设档位为 L2 / L3（默认 L2，Disabled 下也可切换）
- * - Left Trigger / Right Trigger（按住）：全自动放序列（左支杆 / 右支杆，视觉对准 + 并行抬臂 + 自动吐球 + 自动收回；松手即交还手控并安全分步收回）
+ * - Left Trigger / Right Trigger（按住）：360° 全局位姿全自动放序列（左/右支杆对准 + 并行抬臂 + 自动吐球 + 自动收回）
  * - Left Bumper（按住）：地面吸取 Coral，松开自动安全抬臂收回
  * - A / X / B / Y（点按）：手动展开至 L2 / L2_BACK / L3 / L4 档位并保持（便于单轴调参或应急手控）
  * - Right Bumper（按住并松开）：手动展开状态下吐球并在松开后安全分步收回
@@ -106,7 +105,7 @@ public class RobotContainer {
     drivetrain.setDefaultCommand(drivetrain.applyRequest(this::computeManualDriveRequest));
     Runnable manualDriveAction = () -> drivetrain.setControl(computeManualDriveRequest());
 
-    // 2. POV Up：按当前操作手视角将车头方向校准为正前方（红蓝联盟一致），不抢占底盘且全自动对准期间屏蔽防误触
+    // 2. POV Up：将当前车头方向设为操作手摇杆正前方（不篡改 BlueAlliance 全局 Pose2d，避免破坏 MegaTag2 坐标系）
     controller
         .povUp()
         .onTrue(
@@ -114,7 +113,7 @@ public class RobotContainer {
                     () -> {
                       if (isHeadingResetAllowed(
                           CommandScheduler.getInstance().requiring(drivetrain))) {
-                        drivetrain.seedFieldCentric();
+                        drivetrain.setCurrentHeadingAsOperatorForward();
                       }
                     })
                 .ignoringDisable(true));
@@ -195,11 +194,10 @@ public class RobotContainer {
 
   /**
    * 判断当前底盘状态是否允许执行 POV Up 航向校零：
-   * 全自动放球或视觉对准运行期间屏蔽航向重置，防止中途篡改参考系或打断机构收回。
+   * 全自动放球运行期间屏蔽航向重置，防止中途篡改参考系或打断机构收回。
    */
   public static boolean isHeadingResetAllowed(Command currentDriveCommand) {
-    return !(currentDriveCommand instanceof AutoScoreCoralCommand)
-        && !(currentDriveCommand instanceof AlignToCoralCommand);
+    return !(currentDriveCommand instanceof AutoScoreCoralCommand);
   }
 
   /**
@@ -219,7 +217,7 @@ public class RobotContainer {
           || scoreCommand.getState() == ScoreCoralCommand.State.STOW_ARM;
     }
     if (currentPivotCommand instanceof AutoScoreCoralCommand autoScoreCommand) {
-      return autoScoreCommand.getState() == AutoScoreCoralCommand.State.WAIT_FOR_TAG
+      return autoScoreCommand.getState() == AutoScoreCoralCommand.State.WAIT_FOR_LOCALIZATION
           || autoScoreCommand.getState() == AutoScoreCoralCommand.State.STOW_ARM;
     }
     if (currentPivotCommand instanceof StowArmCommand stowArmCommand) {

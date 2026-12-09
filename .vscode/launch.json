@@ -9,7 +9,7 @@
       "name": "Main",
       "request": "launch",
       "mainClass": "frc.robot.Main",
-      "projectName": "shixi"
+      "projectName": "10711_20259993_learning"
     },
     {
       "type": "wpilib",

@@ -23,8 +23,8 @@ public final class IntakeInCommandConstants {
   public static final double END_PIVOT_DEGREES = 60.0;
   public static final double END_WRIST_DEGREES = 30.0;
 
-  /** 松开 LB 后安全抬臂收回的最长等待时长（秒），避免因稳态误差永久卡住。 */
-  public static final double RETRACT_TIMEOUT_SEC = 2.0;
+  /** 松开 LB 后安全抬臂收回的最长等待时长（秒），留足 1/2 速 S-curve 抬升与通信抖动余裕。 */
+  public static final double RETRACT_TIMEOUT_SEC = 3.5;
 
   private IntakeInCommandConstants() {}
 }

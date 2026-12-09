@@ -276,9 +276,17 @@ public class ScoreCoralCommand extends Command {
           break;
         }
         // 低位贴地侧（< 25°）或后仰侧（> 95°）切向前伸档位时，先保持伸缩臂缩回（低位 Brake 防顶出），等 Pivot 进入安全区间再伸臂。
-        extension.holdRetracted(pivot.getAngleDegrees());
-        pivot.setAngle(targetLevel.pivotDegrees);
-        if (pivot.getAngleDegrees() >= ScoreCoralCommandConstants.SAFE_WRIST_MOVE_MIN_PIVOT_DEGREES) {
+        extension.holdRetracted(pivot.hasValidPositionFeedback(), pivot.getAngleDegrees());
+        if (pivot.hasValidPositionFeedback()) {
+          pivot.setAngle(targetLevel.pivotDegrees);
+        } else {
+          pivot.stop();
+        }
+        if (!wrist.hasValidPositionFeedback()) {
+          wrist.stop();
+        } else if (pivot.hasValidPositionFeedback()
+            && pivot.getAngleDegrees()
+                >= ScoreCoralCommandConstants.SAFE_WRIST_MOVE_MIN_PIVOT_DEGREES) {
           wrist.setAngle(targetLevel.wristDegrees);
         }
         if (isPivotSafeToExtend()) {
@@ -287,7 +295,8 @@ public class ScoreCoralCommand extends Command {
         } else if ((now - stateEnteredTimeSec)
             >= ScoreCoralCommandConstants.PIVOT_BEFORE_EXTEND_TIMEOUT_SEC) {
           pivotBeforeExtendTimedOut = true;
-          pivot.stop();
+          pivot.handleMotionTimeout(pivot.getAngleDegrees());
+          wrist.holdCurrentAngleOrStop();
           state = State.DONE;
         }
       }
@@ -398,10 +407,11 @@ public class ScoreCoralCommand extends Command {
           state = State.DONE;
         } else if ((now - stateEnteredTimeSec) >= stowArmTimeoutSec) {
           stowArmTimedOut = true;
-          if (!pivot.atAngle(
-              ScoreCoralCommandConstants.STOW_PIVOT_DEGREES,
-              ScoreCoralCommandConstants.STOW_PIVOT_TOLERANCE_DEG)) {
-            pivot.stop();
+          pivot.handleMotionTimeout(ScoreCoralCommandConstants.STOW_PIVOT_DEGREES);
+          if (!wrist.isWithinAngleBand(
+              ScoreCoralCommandConstants.STOW_WRIST_MIN_DEGREES,
+              ScoreCoralCommandConstants.STOW_WRIST_MAX_DEGREES)) {
+            wrist.handleMotionTimeout();
           }
           state = State.DONE;
         }
@@ -421,6 +431,12 @@ public class ScoreCoralCommand extends Command {
   @Override
   public void end(boolean interrupted) {
     stopRollers();
+    if (interrupted && state != State.DONE) {
+      // 被抢占或取消时立即撤销硬件锁存的伸出与放置目标（如刚下发的 L4 0.95m），防止后续进入等待态仍继续动作。
+      extension.stop();
+      pivot.holdCurrentAngleOrStop();
+      wrist.holdCurrentAngleOrStop();
+    }
     Logger.recordOutput("ScoreCoral/EndReason", interrupted ? "interrupted" : "finished");
   }
 
@@ -469,6 +485,9 @@ public class ScoreCoralCommand extends Command {
   }
 
   private boolean isPivotSafeToExtend() {
+    if (!pivot.hasValidPositionFeedback()) {
+      return false;
+    }
     double angle = pivot.getAngleDegrees();
     return angle >= ScoreCoralCommandConstants.SAFE_EXTEND_MIN_PIVOT_DEGREES
         && angle <= ScoreCoralCommandConstants.SAFE_EXTEND_MAX_PIVOT_DEGREES;
@@ -512,46 +531,58 @@ public class ScoreCoralCommand extends Command {
   }
 
   private void captureRetractHoldAngles() {
-    retractHoldPivotDeg = pivot.isConnected() ? pivot.getAngleDegrees() : Double.NaN;
-    retractHoldWristDeg = wrist.isConnected() ? wrist.getAngleDegrees() : Double.NaN;
+    retractHoldPivotDeg = pivot.hasValidPositionFeedback() ? pivot.getAngleDegrees() : Double.NaN;
+    retractHoldWristDeg = wrist.hasValidPositionFeedback() ? wrist.getAngleDegrees() : Double.NaN;
   }
 
   private void commandRetractExtensionOnly() {
-    if (extension.hasValidPositionFeedback()) {
-      extension.retract();
-    } else {
-      extension.stop();
-    }
-    if (!Double.isNaN(retractHoldPivotDeg) && pivot.isConnected()) {
+    extension.holdRetracted(pivot.hasValidPositionFeedback(), pivot.getAngleDegrees());
+    if (!Double.isNaN(retractHoldPivotDeg) && pivot.hasValidPositionFeedback()) {
       pivot.setAngle(retractHoldPivotDeg);
     } else {
       pivot.stop();
     }
-    if (!Double.isNaN(retractHoldWristDeg) && wrist.isConnected()) {
+    if (!Double.isNaN(retractHoldWristDeg) && wrist.hasValidPositionFeedback()) {
       wrist.setAngle(retractHoldWristDeg);
     } else {
       wrist.stop();
     }
   }
 
-  /** 驱动收回姿态：低位防伸缩臂顶出，Pivot 抬过离地安全角后再收 Wrist，防止手腕抢先回翻顶地。 */
+  /** 驱动收回姿态：低位防伸缩臂顶出，Pivot 反馈有效且离地后再收 Wrist，防止手腕抢先回翻顶地。 */
   private void commandStowArmPose() {
-    extension.holdRetracted(pivot.getAngleDegrees());
-    pivot.setAngle(ScoreCoralCommandConstants.STOW_PIVOT_DEGREES);
-    if (pivot.getAngleDegrees() >= ScoreCoralCommandConstants.SAFE_WRIST_MOVE_MIN_PIVOT_DEGREES) {
+    extension.holdRetracted(pivot.hasValidPositionFeedback(), pivot.getAngleDegrees());
+    if (pivot.hasValidPositionFeedback()) {
+      pivot.setAngle(ScoreCoralCommandConstants.STOW_PIVOT_DEGREES);
+    } else {
+      pivot.stop();
+    }
+    if (!wrist.hasValidPositionFeedback()) {
+      wrist.stop();
+    } else if (pivot.hasValidPositionFeedback()
+        && pivot.getAngleDegrees() >= ScoreCoralCommandConstants.SAFE_WRIST_MOVE_MIN_PIVOT_DEGREES) {
       wrist.setAngle(ScoreCoralCommandConstants.STOW_WRIST_DEGREES);
     }
   }
 
-  /** 驱动目标档位姿态：目标伸缩为 0 时低位采用 Brake 防顶出，Pivot 离地后再转动 Wrist。 */
+  /** 驱动目标档位姿态：目标伸缩为 0 时低位采用 Brake 防顶出，每轴按有效反馈决定输出。 */
   private void commandTargetArmPose() {
     if (targetLevel.extensionMeters <= 1e-6) {
-      extension.holdRetracted(pivot.getAngleDegrees());
-    } else {
+      extension.holdRetracted(pivot.hasValidPositionFeedback(), pivot.getAngleDegrees());
+    } else if (extension.hasValidPositionFeedback() && isPivotSafeToExtend()) {
       extension.setMeters(targetLevel.extensionMeters);
+    } else {
+      extension.holdRetracted(pivot.hasValidPositionFeedback(), pivot.getAngleDegrees());
     }
-    pivot.setAngle(targetLevel.pivotDegrees);
-    if (pivot.getAngleDegrees() >= ScoreCoralCommandConstants.SAFE_WRIST_MOVE_MIN_PIVOT_DEGREES) {
+    if (pivot.hasValidPositionFeedback()) {
+      pivot.setAngle(targetLevel.pivotDegrees);
+    } else {
+      pivot.stop();
+    }
+    if (!wrist.hasValidPositionFeedback()) {
+      wrist.stop();
+    } else if (pivot.hasValidPositionFeedback()
+        && pivot.getAngleDegrees() >= ScoreCoralCommandConstants.SAFE_WRIST_MOVE_MIN_PIVOT_DEGREES) {
       wrist.setAngle(targetLevel.wristDegrees);
     }
   }

@@ -286,8 +286,8 @@ public class MotorIOPhoenix6 implements MotorIO {
 
       var followerTemp = follower.getDeviceTemp();
       var followerCurrent = follower.getStatorCurrent();
-      // 4Hz 是 Phoenix 6 非零状态帧最低支持频率，用于低带宽监控从电机断连、电流与温度。
-      BaseStatusSignal.setUpdateFrequencyForAll(4.0, followerTemp, followerCurrent);
+      // 5Hz 低带宽监控从电机断连、电流与温度，留出略高于 4Hz 最低频的周期余量减少 stale 误判。
+      BaseStatusSignal.setUpdateFrequencyForAll(5.0, followerTemp, followerCurrent);
       followerTemps.add(followerTemp);
       followerStatorCurrents.add(followerCurrent);
       followerConnectedDebouncers.add(new Debouncer(0.5, Debouncer.DebounceType.kFalling));
@@ -351,9 +351,16 @@ public class MotorIOPhoenix6 implements MotorIO {
   @Override
   public void updateInputs(MotorIOInputs inputs) {
     // 仅用基础必发状态信号判定主电机在线状态，不让闭环诊断帧状态拉低 inputs.connected。
-    var status = BaseStatusSignal.refreshAll(masterRefreshSignals);
+    // reportError=false 关闭同步 ErrorReportingJNI 刷屏（避免单次 CAN 抖动拖慢主循环 >100ms），
+    // 断连统一由 Debouncer + Alert 准确上报。
+    var status = BaseStatusSignal.refreshAll(false, masterRefreshSignals);
 
     inputs.connected = connectedDebounce.calculate(status.isOK());
+    boolean posOk =
+        position != null
+            && position.getStatus().isOK()
+            && Double.isFinite(position.getValueAsDouble());
+    inputs.positionValid = posOk;
     inputs.positionRad =
         position != null ? Units.rotationsToRadians(position.getValueAsDouble()) : 0.0;
     inputs.velocityRadPerSec =
@@ -368,7 +375,7 @@ public class MotorIOPhoenix6 implements MotorIO {
     inputs.positionSetpointRad = positionSetpointRad;
 
     if (!followers.isEmpty()) {
-      BaseStatusSignal.refreshAll(followerRefreshSignals);
+      BaseStatusSignal.refreshAll(false, followerRefreshSignals);
       if (inputs.followerTempCelsius.length != followers.size()) {
         inputs.followerTempCelsius = new double[followers.size()];
       }
@@ -397,7 +404,7 @@ public class MotorIOPhoenix6 implements MotorIO {
         && closedLoopError != null) {
       var diagStatus =
           BaseStatusSignal.refreshAll(
-              closedLoopReference, closedLoopReferenceSlope, closedLoopError);
+              false, closedLoopReference, closedLoopReferenceSlope, closedLoopError);
       if (diagStatus.isOK()) {
         inputs.closedLoopReferenceRad =
             Units.rotationsToRadians(closedLoopReference.getValueAsDouble());

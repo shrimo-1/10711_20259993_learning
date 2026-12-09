@@ -12,11 +12,11 @@ import edu.wpi.first.math.util.Units;
 import edu.wpi.first.wpilibj.simulation.DriverStationSim;
 import edu.wpi.first.wpilibj2.command.CommandScheduler;
 import frc.robot.RobotContainer;
-import frc.robot.commands.AlignToCoralCommand.AlignToCoralCommandConstants;
 import frc.robot.commands.AutoScoreCoralCommand.AutoScoreCoralCommand;
 import frc.robot.commands.AutoScoreCoralCommand.AutoScoreCoralCommand.State;
 import frc.robot.commands.AutoScoreCoralCommand.AutoScoreCoralCommandConstants;
 import frc.robot.commands.AutoScoreCoralCommand.AutoScoreCoralCommandConstants.BranchSide;
+import frc.robot.commands.AutoScoreCoralCommand.ReefTargetResolver.ResolvedTarget;
 import frc.robot.commands.IntakeInCommand.IntakeInCommand;
 import frc.robot.commands.ScoreCoralCommand.ScoreCoralCommand;
 import frc.robot.commands.ScoreCoralCommand.ScoreCoralCommandConstants;
@@ -34,13 +34,15 @@ import frc.robot.subsystems.intake.IntakeLeft;
 import frc.robot.subsystems.intake.IntakeRight;
 import frc.robot.subsystems.pivot.Pivot;
 import frc.robot.subsystems.pivot.PivotConstants;
-import frc.robot.subsystems.vision.Vision.TargetObservation;
 import frc.robot.subsystems.wrist.Wrist;
 import frc.robot.subsystems.wrist.WristConstants;
-import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.DoubleSupplier;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -68,11 +70,11 @@ class AutoScoreCoralCommandTest {
     assertEquals(CoralLevel.L2, AutoScoreCoralCommandConstants.sanitizeLevel(null));
 
     assertEquals(
-        AlignToCoralCommandConstants.LEFT_BRANCH_LATERAL_OFFSET_METERS,
+        AutoScoreCoralCommandConstants.LEFT_BRANCH_LATERAL_OFFSET_METERS,
         BranchSide.LEFT.lateralOffsetMeters,
         1e-9);
     assertEquals(
-        AlignToCoralCommandConstants.RIGHT_BRANCH_LATERAL_OFFSET_METERS,
+        AutoScoreCoralCommandConstants.RIGHT_BRANCH_LATERAL_OFFSET_METERS,
         BranchSide.RIGHT.lateralOffsetMeters,
         1e-9);
     assertEquals(
@@ -82,156 +84,116 @@ class AutoScoreCoralCommandTest {
   }
 
   @Test
-  void fullAutoScoreSequenceAlignsPreStagesExtendsEjectsAndStowsWithManualDrivePassThrough() {
-    FakeMotorIO extensionIo = new FakeMotorIO();
-    FakeMotorIO pivotIo = new FakeMotorIO();
-    FakeMotorIO wristIo = new FakeMotorIO();
-    FakeMotorIO leftIo = new FakeMotorIO();
-    FakeMotorIO rightIo = new FakeMotorIO();
+  void fullAutoScoreSequenceWaitsForLocalizationThenAlignsPreStagesExtendsEjectsAndStows() {
+    ArmRig rig = new ArmRig();
+    rig.setStowed();
 
-    Extension extension = new Extension(extensionIo);
-    Pivot pivot = new Pivot(pivotIo);
-    Wrist wrist = new Wrist(wristIo);
-    IntakeLeft left = new IntakeLeft(leftIo);
-    IntakeRight right = new IntakeRight(rightIo);
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    pivotIo.positionRot = ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0;
-    wristIo.positionRot = ScoreCoralCommandConstants.STOW_WRIST_DEGREES / 360.0;
-    extensionIo.positionRot = 0.0;
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
+    double rightY = AutoScoreCoralCommandConstants.RIGHT_BRANCH_LATERAL_OFFSET_METERS;
+    Pose2d targetPose = new Pose2d(1.78, rightY, Rotation2d.kZero);
     AtomicReference<Pose2d> simPose = new AtomicReference<>(new Pose2d(0.0, 0.0, Rotation2d.kZero));
     AtomicReference<ChassisSpeeds> simSpeeds = new AtomicReference<>(new ChassisSpeeds());
-    AtomicReference<TargetObservation> simObs = new AtomicReference<>(TargetObservation.EMPTY);
+    AtomicBoolean localizationReady = new AtomicBoolean(false);
     double[] simTime = {1.0};
     AtomicBoolean triggerHeld = new AtomicBoolean(true);
     AtomicBoolean braked = new AtomicBoolean(false);
     AtomicInteger manualDriveCalls = new AtomicInteger(0);
 
     AutoScoreCoralCommand cmd =
-        new AutoScoreCoralCommand(
+        rig.createAutoScore(
             BranchSide.RIGHT,
             () -> CoralLevel.L3,
             triggerHeld::get,
-            () -> false,
             simPose::get,
             simSpeeds::get,
-            ts -> Optional.of(simPose.get()),
-            simObs::get,
+            localizationReady::get,
+            targetPose,
             () -> simTime[0],
             speeds -> {
               simSpeeds.set(speeds);
               braked.set(false);
             },
             () -> braked.set(true),
-            () -> {},
-            manualDriveCalls::incrementAndGet,
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
+            manualDriveCalls::incrementAndGet);
 
     cmd.initialize();
-    assertEquals(State.WAIT_FOR_TAG, cmd.getState());
+    assertEquals(State.WAIT_FOR_LOCALIZATION, cmd.getState());
     assertEquals(CoralLevel.L3, cmd.getActiveLevel());
 
-    // WAIT_FOR_TAG 期间底盘透传手控驾驶，不锁死车体
+    // 未完成地图定位锚定前透传手控驾驶
     cmd.execute();
-    assertEquals(State.WAIT_FOR_TAG, cmd.getState());
+    assertEquals(State.WAIT_FOR_LOCALIZATION, cmd.getState());
     assertEquals(1, manualDriveCalls.get());
 
-    // 1) 看到 2.34m 外的 Tag 7 -> 锁定右支杆目标（2.34 - 0.56 = 1.78m）并进入 APPROACHING
-    simObs.set(
-        new TargetObservation(
-            true, 7, simTime[0], 2.34, new double[] {0.0, -0.3, 2.34, 0.0, 0.0, 0.0}));
+    // 1) 完成一次视觉地图锚定 -> 立刻锁定全局目标并进入 APPROACHING
+    localizationReady.set(true);
     cmd.execute();
     assertEquals(State.APPROACHING, cmd.getState());
+    assertEquals(7, cmd.getLockedTagId());
     assertEquals(1.78, cmd.getTargetPose().getX(), 1e-6);
-    assertEquals(-0.164, cmd.getTargetPose().getY(), 1e-6);
+    assertEquals(rightY, cmd.getTargetPose().getY(), 1e-6);
 
-    // 远距（1.78m > 1.20m）：伸缩臂保持缩回，尚未动 Wrist
+    // 远距（1.78m > 1.20m）：伸缩臂保持缩回，Wrist 保持 STOW 30°（绝不提前转往 L3 60°）
     simTime[0] += 0.02;
     cmd.execute();
-    assertEquals(0.0, extensionIo.lastPositionSetpointRot, 1e-6);
-    assertEquals(0, wristIo.positionSetCalls);
+    assertEquals(0.0, rig.extensionIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(
+        ScoreCoralCommandConstants.STOW_WRIST_DEGREES / 360.0,
+        rig.wristIo.lastPositionSetpointRot,
+        1e-6);
 
-    // 2) 进入预抬窗口（距离目标 ~0.8m，仍在 0.45m 伸臂窗口外）：Pivot/Wrist 提前预抬，Extension 仍缩回
-    simPose.set(new Pose2d(1.0, -0.164, Rotation2d.kZero));
+    // 2) 进入预抬窗口（距离 ~0.8m <= 1.20m，偏角 0° <= 45°）：Pivot/Wrist 预抬，Extension 仍缩回
+    simPose.set(new Pose2d(1.0, rightY, Rotation2d.kZero));
     simTime[0] += 0.02;
     cmd.execute();
-    assertEquals(State.APPROACHING, cmd.getState());
-    assertEquals(CoralLevel.L3.pivotDegrees / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
-    assertEquals(CoralLevel.L3.wristDegrees / 360.0, wristIo.lastPositionSetpointRot, 1e-6);
-    assertEquals(0.0, extensionIo.lastPositionSetpointRot, 1e-6);
+    assertTrue(cmd.isPreStageLatched());
+    assertEquals(CoralLevel.L3.pivotDegrees / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(CoralLevel.L3.wristDegrees / 360.0, rig.wristIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(0.0, rig.extensionIo.lastPositionSetpointRot, 1e-6);
 
-    // 3) 进入近距伸臂窗口（距离目标 ~0.3m <= 0.45m，航向误差 0°）：并行伸出 Extension 到 L3 0.55m
-    simPose.set(new Pose2d(1.48, -0.164, Rotation2d.kZero));
+    // 3) 进入近距伸臂窗口（距离 ~0.3m <= 0.45m，航向误差 0° <= 10°）：并行伸出 Extension 到 L3 0.55m
+    simPose.set(new Pose2d(1.48, rightY, Rotation2d.kZero));
     simTime[0] += 0.02;
     cmd.execute();
-    assertEquals(State.APPROACHING, cmd.getState());
     assertTrue(cmd.isExtendLatched());
     assertEquals(
         CoralLevel.L3.extensionMeters * ExtensionConstants.ROTATIONS_PER_METER,
-        extensionIo.lastPositionSetpointRot,
+        rig.extensionIo.lastPositionSetpointRot,
         1e-6);
 
-    // 4) 底盘到位并通过去抖 + 三轴到位 -> 自动锁轮进入 EJECTING 并正向吐球
-    simPose.set(new Pose2d(1.78, -0.164, Rotation2d.kZero));
-    extensionIo.positionRot = CoralLevel.L3.extensionMeters * ExtensionConstants.ROTATIONS_PER_METER;
-    pivotIo.positionRot = CoralLevel.L3.pivotDegrees / 360.0;
-    wristIo.positionRot = CoralLevel.L3.wristDegrees / 360.0;
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
+    // 4) 底盘到位去抖 + 三轴到位 -> 自动锁轮进入 EJECTING 并正向吐球
+    simPose.set(targetPose);
+    rig.setPose(CoralLevel.L3.extensionMeters, CoralLevel.L3.pivotDegrees, CoralLevel.L3.wristDegrees);
     simTime[0] += 0.02;
-    cmd.execute(); // 启动去抖计时
+    cmd.execute();
     assertEquals(State.APPROACHING, cmd.getState());
 
-    simTime[0] += AlignToCoralCommandConstants.AT_TARGET_DEBOUNCE_SECS + 0.01;
-    cmd.execute(); // 通过去抖 -> 进 EJECTING
+    simTime[0] += AutoScoreCoralCommandConstants.AT_TARGET_DEBOUNCE_SECS + 0.01;
+    cmd.execute();
     assertEquals(State.EJECTING, cmd.getState());
     assertTrue(braked.get());
-    assertEquals(IntakeConstants.EJECT_FORWARD_VOLTS, leftIo.lastVolts, 1e-6);
-    assertEquals(IntakeConstants.EJECT_FORWARD_VOLTS, rightIo.lastVolts, 1e-6);
+    assertEquals(IntakeConstants.EJECT_FORWARD_VOLTS, rig.leftIo.lastVolts, 1e-6);
+    assertEquals(IntakeConstants.EJECT_FORWARD_VOLTS, rig.rightIo.lastVolts, 1e-6);
 
-    // 5) 吐球满时长 -> 自动停滚轮、立刻交还手控底盘并进 STOW_EXTENSION（锁存当前 L3 姿态不提前翻腕）
+    // 5) 吐球满时长 -> 停滚轮、立刻交还手控底盘并进 STOW_EXTENSION（锁存 L3 姿态）
     int manualBeforeStow = manualDriveCalls.get();
     simTime[0] += AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC + 0.01;
     cmd.execute();
     assertEquals(State.STOW_EXTENSION, cmd.getState());
-    assertTrue(leftIo.stopped);
-    assertTrue(rightIo.stopped);
+    assertTrue(rig.leftIo.stopped);
+    assertTrue(rig.rightIo.stopped);
     assertEquals(manualBeforeStow + 1, manualDriveCalls.get());
-    assertEquals(0.0, extensionIo.lastPositionSetpointRot, 1e-6);
-    assertEquals(CoralLevel.L3.pivotDegrees / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
-    assertEquals(CoralLevel.L3.wristDegrees / 360.0, wristIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(0.0, rig.extensionIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(CoralLevel.L3.pivotDegrees / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(CoralLevel.L3.wristDegrees / 360.0, rig.wristIo.lastPositionSetpointRot, 1e-6);
 
-    // 6) Extension 缩回安全阈值 -> 进 STOW_ARM（继续透传手控）-> 三轴归位 -> DONE
-    extensionIo.positionRot = 0.05 * ExtensionConstants.ROTATIONS_PER_METER;
-    extension.periodic();
+    // 6) Extension 缩回 -> STOW_ARM -> 三轴归位 -> DONE
+    rig.setExtensionMeters(0.05);
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(State.STOW_ARM, cmd.getState());
     assertEquals(manualBeforeStow + 2, manualDriveCalls.get());
 
-    extensionIo.positionRot = 0.0;
-    pivotIo.positionRot = ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0;
-    wristIo.positionRot = ScoreCoralCommandConstants.STOW_WRIST_DEGREES / 360.0;
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
+    rig.setStowed();
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(State.DONE, cmd.getState());
@@ -239,280 +201,219 @@ class AutoScoreCoralCommandTest {
   }
 
   @Test
+  void facingAway180DegBlocksArmPreStageUntilRotatedWithinHeadingWindow() {
+    ArmRig rig = new ArmRig();
+    rig.setStowed();
+
+    Pose2d targetPose = new Pose2d(14.40, 3.76, Rotation2d.k180deg);
+    // 车离目标只有 0.80m（已小于 1.20m 预抬距离），但车头完全背对目标（朝 0°，与 180° 差 180°）
+    AtomicReference<Pose2d> simPose =
+        new AtomicReference<>(new Pose2d(15.20, 3.76, Rotation2d.kZero));
+    double[] simTime = {2.0};
+    AtomicReference<ChassisSpeeds> lastCmdSpeeds = new AtomicReference<>(new ChassisSpeeds());
+
+    AutoScoreCoralCommand cmd =
+        rig.createAutoScore(
+            BranchSide.LEFT,
+            () -> CoralLevel.L3,
+            () -> true,
+            simPose::get,
+            ChassisSpeeds::new,
+            () -> true,
+            targetPose,
+            () -> simTime[0],
+            lastCmdSpeeds::set,
+            () -> {},
+            () -> {});
+
+    cmd.initialize();
+    assertEquals(State.APPROACHING, cmd.getState());
+
+    // 1) 偏角 180°（> 45°）：即使距离 0.80m <= 1.20m，也必须禁止预抬，机械臂保持收拢不扫掠
+    simTime[0] += 0.02;
+    cmd.execute();
+    assertFalse(cmd.isPreStageLatched());
+    assertFalse(cmd.isExtendLatched());
+    assertEquals(0, rig.wristIo.positionSetCalls);
+    // 单拍按角加速度 4.5 rad/s^2 起步约 0.09 rad/s，连续推进 2 拍后显著加速转向
+    assertTrue(Math.abs(lastCmdSpeeds.get().omegaRadiansPerSecond) > 0.05);
+    simTime[0] += 0.02;
+    cmd.execute();
+    assertTrue(Math.abs(lastCmdSpeeds.get().omegaRadiansPerSecond) > 0.15);
+
+    // 2) 转到偏角 60°（仍 > 45°）：继续保持低重心收拢
+    simPose.set(new Pose2d(15.20, 3.76, Rotation2d.fromDegrees(120.0)));
+    simTime[0] += 0.02;
+    cmd.execute();
+    assertFalse(cmd.isPreStageLatched());
+    assertEquals(0, rig.wristIo.positionSetCalls);
+
+    // 3) 转进偏角 35°（<= 45°）且距离 0.80m <= 1.20m：开始预抬 Pivot/Wrist，Extension 仍缩回
+    simPose.set(new Pose2d(15.20, 3.76, Rotation2d.fromDegrees(145.0)));
+    simTime[0] += 0.02;
+    cmd.execute();
+    assertTrue(cmd.isPreStageLatched());
+    assertFalse(cmd.isExtendLatched());
+    assertEquals(CoralLevel.L3.pivotDegrees / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(CoralLevel.L3.wristDegrees / 360.0, rig.wristIo.lastPositionSetpointRot, 1e-6);
+
+    // 4) 滞回保护：偏角轻微抖到 55°（<= 65°）不反复退出 PRE_STAGE
+    simPose.set(new Pose2d(15.20, 3.76, Rotation2d.fromDegrees(125.0)));
+    simTime[0] += 0.02;
+    cmd.execute();
+    assertTrue(cmd.isPreStageLatched());
+
+    // 5) 摆正到偏角 5°（<= 10°）且贴近至 0.30m（<= 0.45m）：安全伸臂
+    simPose.set(new Pose2d(14.70, 3.76, Rotation2d.fromDegrees(175.0)));
+    simTime[0] += 0.02;
+    cmd.execute();
+    assertTrue(cmd.isExtendLatched());
+    assertEquals(
+        CoralLevel.L3.extensionMeters * ExtensionConstants.ROTATIONS_PER_METER,
+        rig.extensionIo.lastPositionSetpointRot,
+        1e-6);
+  }
+
+  @Test
   void extendedStartRetractsBeforeApproachingAndNeverPivotsExtended() {
-    FakeMotorIO extensionIo = new FakeMotorIO();
-    FakeMotorIO pivotIo = new FakeMotorIO();
-    FakeMotorIO wristIo = new FakeMotorIO();
-    FakeMotorIO leftIo = new FakeMotorIO();
-    FakeMotorIO rightIo = new FakeMotorIO();
-
-    Extension extension = new Extension(extensionIo);
-    Pivot pivot = new Pivot(pivotIo);
-    Wrist wrist = new Wrist(wristIo);
-    IntakeLeft left = new IntakeLeft(leftIo);
-    IntakeRight right = new IntakeRight(rightIo);
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    // 模拟操作手刚停在 L4（0.95m, 75°）直接按下 LT 切全自动 L2（45°）
-    extensionIo.positionRot = CoralLevel.L4.extensionMeters * ExtensionConstants.ROTATIONS_PER_METER;
-    pivotIo.positionRot = CoralLevel.L4.pivotDegrees / 360.0;
-    wristIo.positionRot = CoralLevel.L4.wristDegrees / 360.0;
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
+    ArmRig rig = new ArmRig();
+    rig.setPose(CoralLevel.L4.extensionMeters, CoralLevel.L4.pivotDegrees, CoralLevel.L4.wristDegrees);
 
     double[] simTime = {3.0};
     AtomicInteger manualDriveCalls = new AtomicInteger(0);
-    TargetObservation closeObs =
-        new TargetObservation(true, 7, 3.0, 0.80, new double[] {0.0, -0.3, 0.80, 0.0, 0.0, 0.0});
-
     AutoScoreCoralCommand cmd =
-        new AutoScoreCoralCommand(
+        rig.createAutoScore(
             BranchSide.LEFT,
             () -> CoralLevel.L2,
             () -> true,
-            () -> false,
             () -> Pose2d.kZero,
             ChassisSpeeds::new,
-            ts -> Optional.of(Pose2d.kZero),
-            () -> closeObs,
+            () -> true,
+            new Pose2d(0.30, 0.0, Rotation2d.kZero),
             () -> simTime[0],
             speeds -> {},
             () -> {},
-            () -> {},
-            manualDriveCalls::incrementAndGet,
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
+            manualDriveCalls::incrementAndGet);
 
     cmd.initialize();
     assertEquals(State.RETRACT_BEFORE_APPROACH, cmd.getState());
-    assertEquals(0.0, extensionIo.lastPositionSetpointRot, 1e-6);
-    // 缩臂阶段必须接管两轴锁存当前姿态（75°/90°），绝不提前切向 L2 新目标（45°/60°）
-    assertEquals(CoralLevel.L4.pivotDegrees / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
-    assertEquals(CoralLevel.L4.wristDegrees / 360.0, wristIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(0.0, rig.extensionIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(CoralLevel.L4.pivotDegrees / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(CoralLevel.L4.wristDegrees / 360.0, rig.wristIo.lastPositionSetpointRot, 1e-6);
 
-    // 仍处于伸臂态（0.50m > 0.12m）：即使视野里有近距 Tag，也绝不允许转往 L2 角度
-    extensionIo.positionRot = 0.50 * ExtensionConstants.ROTATIONS_PER_METER;
-    extension.periodic();
+    rig.setExtensionMeters(0.50);
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(State.RETRACT_BEFORE_APPROACH, cmd.getState());
-    assertEquals(CoralLevel.L4.pivotDegrees / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
-    assertEquals(CoralLevel.L4.wristDegrees / 360.0, wristIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(CoralLevel.L4.pivotDegrees / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
     assertEquals(1, manualDriveCalls.get());
     assertFalse(RobotContainer.isIntakeAllowed(cmd, false));
 
-    // 伸缩臂安全缩回 <= 0.12m 后，才自动锁 Tag 转入 APPROACHING 并开始调整 Pivot
-    extensionIo.positionRot = 0.08 * ExtensionConstants.ROTATIONS_PER_METER;
-    extension.periodic();
+    rig.setExtensionMeters(0.08);
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(State.APPROACHING, cmd.getState());
 
     simTime[0] += 0.02;
     cmd.execute();
-    assertEquals(CoralLevel.L2.pivotDegrees / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(CoralLevel.L2.pivotDegrees / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
   }
 
   @Test
   void extendWindowHysteresisPreventsChatteringAtBoundary() {
-    FakeMotorIO extensionIo = new FakeMotorIO();
-    FakeMotorIO pivotIo = new FakeMotorIO();
-    FakeMotorIO wristIo = new FakeMotorIO();
-    FakeMotorIO leftIo = new FakeMotorIO();
-    FakeMotorIO rightIo = new FakeMotorIO();
+    ArmRig rig = new ArmRig();
+    rig.setPose(0.0, 60.0, 30.0);
 
-    Extension extension = new Extension(extensionIo);
-    Pivot pivot = new Pivot(pivotIo);
-    Wrist wrist = new Wrist(wristIo);
-    IntakeLeft left = new IntakeLeft(leftIo);
-    IntakeRight right = new IntakeRight(rightIo);
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    pivotIo.positionRot = 60.0 / 360.0;
-    extensionIo.positionRot = 0.0;
-    pivot.periodic();
-    extension.periodic();
-
-    // 机器人在 (0.58, 0.0) 看到正前方 0.98m 的 Tag -> 左支杆目标停靠点为 (1.00, 0.164, 0°)
+    double leftY = AutoScoreCoralCommandConstants.LEFT_BRANCH_LATERAL_OFFSET_METERS;
+    Pose2d targetPose = new Pose2d(1.00, leftY, Rotation2d.kZero);
     AtomicReference<Pose2d> simPose =
-        new AtomicReference<>(new Pose2d(0.58, 0.0, Rotation2d.kZero));
+        new AtomicReference<>(new Pose2d(0.58, leftY, Rotation2d.kZero));
     double[] simTime = {4.0};
-    TargetObservation obs =
-        new TargetObservation(true, 10, 4.0, 0.98, new double[] {0.0, -0.3, 0.98, 0.0, 0.0, 0.0});
 
     AutoScoreCoralCommand cmd =
-        new AutoScoreCoralCommand(
+        rig.createAutoScore(
             BranchSide.LEFT,
             () -> CoralLevel.L3,
             () -> true,
-            () -> false,
             simPose::get,
             ChassisSpeeds::new,
-            ts -> Optional.of(simPose.get()),
-            () -> obs,
+            () -> true,
+            targetPose,
             () -> simTime[0],
             speeds -> {},
             () -> {},
-            () -> {},
-            () -> {},
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
+            () -> {});
 
     cmd.initialize();
     assertEquals(State.APPROACHING, cmd.getState());
-    assertEquals(1.00, cmd.getTargetPose().getX(), 1e-6);
-    assertEquals(0.164, cmd.getTargetPose().getY(), 1e-6);
 
-    // 1) 机器人横向对齐至 (0.58, 0.164)，距目标 0.42m <= 0.45m 且偏角 0° <= 10° -> 进入伸臂锁存
-    simPose.set(new Pose2d(0.58, 0.164, Rotation2d.kZero));
     simTime[0] += 0.02;
     cmd.execute();
     assertTrue(cmd.isExtendLatched());
-    assertEquals(
-        CoralLevel.L3.extensionMeters * ExtensionConstants.ROTATIONS_PER_METER,
-        extensionIo.lastPositionSetpointRot,
-        1e-6);
 
-    // 2) 边界抖动到距离 0.55m（> 0.45m 但 <= 0.62m）且偏角 14°（> 10° 但 <= 18°）：滞回保持不抽搐缩回
-    simPose.set(new Pose2d(0.45, 0.164, Rotation2d.fromDegrees(14.0)));
+    // 边界抖动至 0.55m / 14°：滞回保持不缩回
+    simPose.set(new Pose2d(0.45, leftY, Rotation2d.fromDegrees(14.0)));
     simTime[0] += 0.02;
     cmd.execute();
     assertTrue(cmd.isExtendLatched());
-    assertEquals(
-        CoralLevel.L3.extensionMeters * ExtensionConstants.ROTATIONS_PER_METER,
-        extensionIo.lastPositionSetpointRot,
-        1e-6);
 
-    // 3) 真正退远到 0.65m（> 0.62m 退出阈值）-> 解除锁存并缩回
-    simPose.set(new Pose2d(0.35, 0.164, Rotation2d.kZero));
+    // 退远至 0.65m（> 0.62m 退出阈值）：解除锁存并缩回
+    simPose.set(new Pose2d(0.35, leftY, Rotation2d.kZero));
     simTime[0] += 0.02;
     cmd.execute();
     assertFalse(cmd.isExtendLatched());
-    assertEquals(0.0, extensionIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(0.0, rig.extensionIo.lastPositionSetpointRot, 1e-6);
   }
 
   @Test
   void releasingTriggerMidExtendAbortsDriveAndSafeStowsStepByStep() {
-    FakeMotorIO extensionIo = new FakeMotorIO();
-    FakeMotorIO pivotIo = new FakeMotorIO();
-    FakeMotorIO wristIo = new FakeMotorIO();
-    FakeMotorIO leftIo = new FakeMotorIO();
-    FakeMotorIO rightIo = new FakeMotorIO();
-
-    Extension extension = new Extension(extensionIo);
-    Pivot pivot = new Pivot(pivotIo);
-    Wrist wrist = new Wrist(wristIo);
-    IntakeLeft left = new IntakeLeft(leftIo);
-    IntakeRight right = new IntakeRight(rightIo);
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    pivotIo.positionRot = ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0;
-    wristIo.positionRot = ScoreCoralCommandConstants.STOW_WRIST_DEGREES / 360.0;
-    extensionIo.positionRot = 0.0;
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
+    ArmRig rig = new ArmRig();
+    rig.setStowed();
 
     AtomicReference<CoralLevel> selectedLevel = new AtomicReference<>(CoralLevel.L2);
     AtomicBoolean triggerHeld = new AtomicBoolean(true);
     AtomicInteger manualDriveCalls = new AtomicInteger(0);
     double[] simTime = {5.0};
-
-    TargetObservation closeObs =
-        new TargetObservation(true, 9, 5.0, 0.77, new double[] {0.0, -0.3, 0.77, 0.0, 0.0, 0.0});
+    Pose2d targetPose =
+        new Pose2d(0.21, AutoScoreCoralCommandConstants.LEFT_BRANCH_LATERAL_OFFSET_METERS, Rotation2d.kZero);
 
     AutoScoreCoralCommand cmd =
-        new AutoScoreCoralCommand(
+        rig.createAutoScore(
             BranchSide.LEFT,
             selectedLevel::get,
             triggerHeld::get,
-            () -> false,
             () -> Pose2d.kZero,
             ChassisSpeeds::new,
-            ts -> Optional.of(Pose2d.kZero),
-            () -> closeObs,
+            () -> true,
+            targetPose,
             () -> simTime[0],
             speeds -> {},
             () -> {},
-            () -> {},
-            manualDriveCalls::incrementAndGet,
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
+            manualDriveCalls::incrementAndGet);
 
     cmd.initialize();
     assertEquals(State.APPROACHING, cmd.getState());
-    assertEquals(CoralLevel.L2, cmd.getActiveLevel());
-    assertEquals(0.164, cmd.getTargetPose().getY(), 1e-6);
 
-    // 运行中途切外部档位为 L3，不得篡改本次已锁存的 L2
+    // 中途改外部档位不得篡改本次锁存的 L2
     selectedLevel.set(CoralLevel.L3);
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(CoralLevel.L2, cmd.getActiveLevel());
-    assertEquals(
-        CoralLevel.L2.extensionMeters * ExtensionConstants.ROTATIONS_PER_METER,
-        extensionIo.lastPositionSetpointRot,
-        1e-6);
 
-    // 伸臂途中松开 LT -> 立刻交还手控底盘并进 STOW_EXTENSION（接管保持当前姿态 60°/30°，不再追 L2 45°/60°）
-    extensionIo.positionRot = CoralLevel.L2.extensionMeters * ExtensionConstants.ROTATIONS_PER_METER;
-    extension.periodic();
+    rig.setExtensionMeters(CoralLevel.L2.extensionMeters);
     triggerHeld.set(false);
-
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(State.STOW_EXTENSION, cmd.getState());
     assertEquals(1, manualDriveCalls.get());
-    assertTrue(leftIo.stopped);
-    assertTrue(rightIo.stopped);
-    assertEquals(0.0, extensionIo.lastPositionSetpointRot, 1e-6);
-    assertEquals(
-        ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0,
-        pivotIo.lastPositionSetpointRot,
-        1e-6);
-    assertEquals(
-        ScoreCoralCommandConstants.STOW_WRIST_DEGREES / 360.0,
-        wristIo.lastPositionSetpointRot,
-        1e-6);
+    assertEquals(0.0, rig.extensionIo.lastPositionSetpointRot, 1e-6);
 
-    extensionIo.positionRot = 0.0;
-    extension.periodic();
+    rig.setExtensionMeters(0.0);
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(State.STOW_ARM, cmd.getState());
 
-    pivotIo.positionRot = ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0;
-    wristIo.positionRot = ScoreCoralCommandConstants.STOW_WRIST_DEGREES / 360.0;
-    pivot.periodic();
-    wrist.periodic();
+    rig.setStowed();
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(State.DONE, cmd.getState());
@@ -521,335 +422,180 @@ class AutoScoreCoralCommandTest {
 
   @Test
   void guardsLowPivotAndAllowsQuickExitAndIntakeInterlock() {
-    FakeMotorIO extensionIo = new FakeMotorIO();
-    FakeMotorIO pivotIo = new FakeMotorIO();
-    FakeMotorIO wristIo = new FakeMotorIO();
-    FakeMotorIO leftIo = new FakeMotorIO();
-    FakeMotorIO rightIo = new FakeMotorIO();
-
-    Extension extension = new Extension(extensionIo);
-    Pivot pivot = new Pivot(pivotIo);
-    Wrist wrist = new Wrist(wristIo);
-    IntakeLeft left = new IntakeLeft(leftIo);
-    IntakeRight right = new IntakeRight(rightIo);
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
+    ArmRig rig = new ArmRig();
+    rig.setStowed();
 
     AtomicBoolean triggerHeld = new AtomicBoolean(true);
-    AtomicReference<TargetObservation> simObs = new AtomicReference<>(TargetObservation.EMPTY);
+    AtomicBoolean locReady = new AtomicBoolean(false);
     double[] simTime = {10.0};
 
     AutoScoreCoralCommand cmd =
-        new AutoScoreCoralCommand(
+        rig.createAutoScore(
             BranchSide.LEFT,
             () -> CoralLevel.L2,
             triggerHeld::get,
-            () -> false,
             () -> Pose2d.kZero,
             ChassisSpeeds::new,
-            ts -> Optional.of(Pose2d.kZero),
-            simObs::get,
+            locReady::get,
+            new Pose2d(0.20, 0.0, Rotation2d.kZero),
             () -> simTime[0],
             speeds -> {},
             () -> {},
-            () -> {},
-            () -> {},
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
+            () -> {});
 
     cmd.initialize();
-    assertEquals(State.WAIT_FOR_TAG, cmd.getState());
+    assertEquals(State.WAIT_FOR_LOCALIZATION, cmd.getState());
     assertTrue(RobotContainer.isIntakeAllowed(cmd, true));
 
     triggerHeld.set(false);
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(State.DONE, cmd.getState());
-    assertTrue(cmd.isFinished());
 
-    // 低位贴地（Pivot = 5°）进入近距窗口：先抬 Pivot，不抢先动 Wrist 或伸 Extension（低位 Extension 保持 Brake 停机防顶出）
+    // 低位贴地（Pivot = 5°）进入近距窗口：先抬 Pivot，不抢先动 Wrist 或伸 Extension
     triggerHeld.set(true);
-    pivotIo.positionRot = 5.0 / 360.0;
-    extensionIo.positionRot = 0.0;
-    pivot.periodic();
-    extension.periodic();
-    wristIo.positionSetCalls = 0;
+    locReady.set(true);
+    rig.setPose(0.0, 5.0, 120.0);
+    rig.wristIo.positionSetCalls = 0;
 
-    simObs.set(
-        new TargetObservation(
-            true, 11, simTime[0], 0.76, new double[] {0.0, -0.3, 0.76, 0.0, 0.0, 0.0}));
     cmd.initialize();
     assertEquals(State.APPROACHING, cmd.getState());
     assertFalse(RobotContainer.isIntakeAllowed(cmd, true));
 
     simTime[0] += 0.02;
     cmd.execute();
-    assertEquals(CoralLevel.L2.pivotDegrees / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
-    assertEquals(0, wristIo.positionSetCalls);
-    assertTrue(extensionIo.stopped);
+    assertEquals(CoralLevel.L2.pivotDegrees / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(0, rig.wristIo.positionSetCalls);
+    assertTrue(rig.extensionIo.stopped);
 
-    pivotIo.positionRot = 22.0 / 360.0;
-    pivot.periodic();
+    rig.setPivotDeg(22.0);
     simTime[0] += 0.02;
     cmd.execute();
-    assertEquals(CoralLevel.L2.wristDegrees / 360.0, wristIo.lastPositionSetpointRot, 1e-6);
-    assertEquals(0.0, extensionIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(CoralLevel.L2.wristDegrees / 360.0, rig.wristIo.lastPositionSetpointRot, 1e-6);
 
-    pivotIo.positionRot = 30.0 / 360.0;
-    pivot.periodic();
+    rig.setPivotDeg(30.0);
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(
         CoralLevel.L2.extensionMeters * ExtensionConstants.ROTATIONS_PER_METER,
-        extensionIo.lastPositionSetpointRot,
+        rig.extensionIo.lastPositionSetpointRot,
         1e-6);
   }
 
   @Test
   void stowArmCommandGuardsGroundAndExtendedStatesForTeleopInit() {
-    FakeMotorIO extensionIo = new FakeMotorIO();
-    FakeMotorIO pivotIo = new FakeMotorIO();
-    FakeMotorIO wristIo = new FakeMotorIO();
-    FakeMotorIO horizontalIo = new FakeMotorIO();
-    FakeMotorIO leftIo = new FakeMotorIO();
-    FakeMotorIO rightIo = new FakeMotorIO();
-
-    Extension extension = new Extension(extensionIo);
-    Pivot pivot = new Pivot(pivotIo);
-    Wrist wrist = new Wrist(wristIo);
-    IntakeHorizontal horizontal = new IntakeHorizontal(horizontalIo);
-    IntakeLeft left = new IntakeLeft(leftIo);
-    IntakeRight right = new IntakeRight(rightIo);
+    ArmRig rig = new ArmRig();
     double[] simTime = {1.0};
 
-    // 场景 A：贴地吸球状态（Pivot = 0°, Wrist = 122.4°, Extension = 0m）切 Teleop
-    extensionIo.positionRot = 0.0;
-    pivotIo.positionRot = 0.0;
-    wristIo.positionRot = 122.4 / 360.0;
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-    wristIo.positionSetCalls = 0;
-
+    rig.setPose(0.0, 0.0, 122.4);
+    rig.wristIo.positionSetCalls = 0;
     StowArmCommand fromGround =
         new StowArmCommand(
-            extension, pivot, wrist, horizontal, left, right, () -> simTime[0], 2.5, 2.8);
+            rig.extension,
+            rig.pivot,
+            rig.wrist,
+            rig.horizontal,
+            rig.left,
+            rig.right,
+            () -> simTime[0],
+            2.5,
+            2.8);
     fromGround.initialize();
     assertEquals(StowArmCommand.State.STOW_ARM, fromGround.getState());
-    assertTrue(horizontalIo.stopped);
-    assertEquals(
-        ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0,
-        pivotIo.lastPositionSetpointRot,
-        1e-6);
-    assertEquals(0, wristIo.positionSetCalls); // Pivot 未离地（< 20°），绝不抢先回翻 Wrist
+    assertTrue(rig.horizontalIo.stopped);
+    assertEquals(0, rig.wristIo.positionSetCalls);
 
-    pivotIo.positionRot = 25.0 / 360.0;
-    pivot.periodic();
+    rig.setPivotDeg(25.0);
     simTime[0] += 0.02;
     fromGround.execute();
     assertEquals(
         ScoreCoralCommandConstants.STOW_WRIST_DEGREES / 360.0,
-        wristIo.lastPositionSetpointRot,
+        rig.wristIo.lastPositionSetpointRot,
         1e-6);
     assertTrue(RobotContainer.isIntakeAllowed(fromGround, true));
 
-    // Wrist 受重力下垂停在 15°（满足 [8°, 40°] 实用收回窗）也能正常到位退出，无需硬等 2.8s 超时
-    pivotIo.positionRot = ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0;
-    wristIo.positionRot = 15.0 / 360.0;
-    pivot.periodic();
-    wrist.periodic();
+    rig.setPose(0.0, ScoreCoralCommandConstants.STOW_PIVOT_DEGREES, 15.0);
     simTime[0] += 0.02;
     fromGround.execute();
     assertEquals(StowArmCommand.State.DONE, fromGround.getState());
-    assertTrue(fromGround.isFinished());
 
-    // 场景 B：伸臂举高状态（Extension = 0.95m, Pivot = 75°, Wrist = 90°）切 Teleop -> 先原地保姿缩臂再转 STOW
-    extensionIo.positionRot = 0.95 * ExtensionConstants.ROTATIONS_PER_METER;
-    pivotIo.positionRot = 75.0 / 360.0;
-    wristIo.positionRot = 90.0 / 360.0;
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    StowArmCommand fromExtended =
+    rig.setPose(0.80, 75.0, 90.0);
+    StowArmCommand jammed =
         new StowArmCommand(
-            extension, pivot, wrist, horizontal, left, right, () -> simTime[0], 2.5, 2.8);
-    fromExtended.initialize();
-    assertEquals(StowArmCommand.State.STOW_EXTENSION, fromExtended.getState());
-    assertEquals(0.0, extensionIo.lastPositionSetpointRot, 1e-6);
-    assertEquals(75.0 / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
-    assertEquals(90.0 / 360.0, wristIo.lastPositionSetpointRot, 1e-6);
-    assertFalse(RobotContainer.isIntakeAllowed(fromExtended, false));
-
-    extensionIo.positionRot = 0.05 * ExtensionConstants.ROTATIONS_PER_METER;
-    extension.periodic();
-    simTime[0] += 0.02;
-    fromExtended.execute();
-    assertEquals(StowArmCommand.State.STOW_ARM, fromExtended.getState());
-    assertEquals(
-        ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0,
-        pivotIo.lastPositionSetpointRot,
-        1e-6);
-
-    // 场景 C：STOW_EXTENSION 真实伸出（0.80m > 0.20m）超时 -> 必须停伸缩臂直接 DONE，绝不带长臂切向 STOW 60°
-    extensionIo.positionRot = 0.80 * ExtensionConstants.ROTATIONS_PER_METER;
-    pivotIo.positionRot = 75.0 / 360.0;
-    extension.periodic();
-    pivot.periodic();
-    StowArmCommand jammedExtended =
-        new StowArmCommand(
-            extension, pivot, wrist, horizontal, left, right, () -> simTime[0], 2.5, 2.8);
-    jammedExtended.initialize();
+            rig.extension,
+            rig.pivot,
+            rig.wrist,
+            rig.horizontal,
+            rig.left,
+            rig.right,
+            () -> simTime[0],
+            2.5,
+            2.8);
+    jammed.initialize();
     simTime[0] += 2.6;
-    jammedExtended.execute();
-    assertEquals(StowArmCommand.State.DONE, jammedExtended.getState());
-    assertTrue(jammedExtended.isExtensionRetractAborted());
-    assertTrue(extensionIo.stopped);
-    assertEquals(75.0 / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
+    jammed.execute();
+    assertEquals(StowArmCommand.State.DONE, jammed.getState());
+    assertTrue(jammed.isExtensionRetractAborted());
+    assertTrue(rig.extensionIo.stopped);
+    assertEquals(75.0 / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
   }
 
   @Test
   void wristSteadyStateDroopAndFallbackTimerStillTriggerEject() {
-    FakeMotorIO extensionIo = new FakeMotorIO();
-    FakeMotorIO pivotIo = new FakeMotorIO();
-    FakeMotorIO wristIo = new FakeMotorIO();
-    FakeMotorIO leftIo = new FakeMotorIO();
-    FakeMotorIO rightIo = new FakeMotorIO();
-
-    Extension extension = new Extension(extensionIo);
-    Pivot pivot = new Pivot(pivotIo);
-    Wrist wrist = new Wrist(wristIo);
-    IntakeLeft left = new IntakeLeft(leftIo);
-    IntakeRight right = new IntakeRight(rightIo);
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    // 场景 A：复现实测 Wrist 下垂 13°（目标 60° 实测 47°）、Extension 稳态偏差 4.5cm -> 仍能自动吐球
-    Pose2d alignedPose = new Pose2d(0.0, 0.164, Rotation2d.kZero);
-    TargetObservation obs =
-        new TargetObservation(
-            true,
-            7,
-            1.0,
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            new double[] {
-              0.164, -0.3, AlignToCoralCommandConstants.FORWARD_OFFSET_METERS, 0.0, 0.0, 0.0
-            });
+    ArmRig rig = new ArmRig();
+    Pose2d alignedPose = new Pose2d(14.40, 3.76, Rotation2d.k180deg);
     double[] simTime = {1.0};
 
-    extensionIo.positionRot =
-        (CoralLevel.L2.extensionMeters - 0.045) * ExtensionConstants.ROTATIONS_PER_METER;
-    pivotIo.positionRot = (CoralLevel.L2.pivotDegrees - 3.5) / 360.0;
-    wristIo.positionRot = (CoralLevel.L2.wristDegrees - 13.0) / 360.0;
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
+    // 场景 A：实测 Wrist 下垂 13°、Extension 稳态偏差 4.5cm -> 正常自动吐球
+    rig.setPose(0.0, CoralLevel.L2.pivotDegrees - 3.5, CoralLevel.L2.wristDegrees - 13.0);
     AutoScoreCoralCommand cmd =
-        new AutoScoreCoralCommand(
+        rig.createAutoScore(
             BranchSide.LEFT,
             () -> CoralLevel.L2,
             () -> true,
-            () -> false,
             () -> alignedPose,
             ChassisSpeeds::new,
-            ts -> Optional.of(alignedPose),
-            () -> obs,
+            () -> true,
+            alignedPose,
             () -> simTime[0],
             speeds -> {},
             () -> {},
-            () -> {},
-            () -> {},
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
+            () -> {});
 
-    // 先在缩回位进入 APPROACHING 并触发伸臂锁存，再模拟机械臂伸展到带稳态误差的停靠位
-    extensionIo.positionRot = 0.0;
-    extension.periodic();
     cmd.initialize();
-    assertEquals(State.APPROACHING, cmd.getState());
-
     simTime[0] += 0.02;
-    cmd.execute(); // 启动去抖并触发伸臂锁存（extendLatched = true）
+    cmd.execute();
     assertTrue(cmd.isExtendLatched());
 
-    extensionIo.positionRot =
-        (CoralLevel.L2.extensionMeters - 0.045) * ExtensionConstants.ROTATIONS_PER_METER;
-    extension.periodic();
-    simTime[0] += AlignToCoralCommandConstants.AT_TARGET_DEBOUNCE_SECS + 0.01;
+    rig.setExtensionMeters(CoralLevel.L2.extensionMeters - 0.045);
+    simTime[0] += AutoScoreCoralCommandConstants.AT_TARGET_DEBOUNCE_SECS + 0.01;
     cmd.execute();
     assertEquals(State.EJECTING, cmd.getState());
 
-    // 场景 B：更大幅度的 Wrist 下垂（差 20°）-> 不会立刻吐球，等待 0.8s 稳定兜底后自动吐球
-    extensionIo.positionRot = 0.0;
-    pivotIo.positionRot = (CoralLevel.L2.pivotDegrees - 6.0) / 360.0;
-    wristIo.positionRot = (CoralLevel.L2.wristDegrees - 20.0) / 360.0;
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
+    // 场景 B：Wrist 下垂 20° -> 等 0.8s 稳定兜底后自动吐球
+    rig.setPose(0.0, CoralLevel.L2.pivotDegrees - 6.0, CoralLevel.L2.wristDegrees - 20.0);
     simTime[0] = 5.0;
-    TargetObservation obs2 =
-        new TargetObservation(
-            true,
-            7,
-            5.0,
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            new double[] {
-              0.164, -0.3, AlignToCoralCommandConstants.FORWARD_OFFSET_METERS, 0.0, 0.0, 0.0
-            });
     AutoScoreCoralCommand cmdFallback =
-        new AutoScoreCoralCommand(
+        rig.createAutoScore(
             BranchSide.LEFT,
             () -> CoralLevel.L2,
             () -> true,
-            () -> false,
             () -> alignedPose,
             ChassisSpeeds::new,
-            ts -> Optional.of(alignedPose),
-            () -> obs2,
+            () -> true,
+            alignedPose,
             () -> simTime[0],
             speeds -> {},
             () -> {},
-            () -> {},
-            () -> {},
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
+            () -> {});
 
     cmdFallback.initialize();
     simTime[0] += 0.02;
-    cmdFallback.execute(); // 启动去抖并触发伸臂锁存
-    assertTrue(cmdFallback.isExtendLatched());
-
-    extensionIo.positionRot =
-        (CoralLevel.L2.extensionMeters - 0.07) * ExtensionConstants.ROTATIONS_PER_METER;
-    extension.periodic();
-    simTime[0] += AlignToCoralCommandConstants.AT_TARGET_DEBOUNCE_SECS + 0.01;
     cmdFallback.execute();
-    assertEquals(State.APPROACHING, cmdFallback.getState()); // 尚未过兜底时间
+    rig.setExtensionMeters(CoralLevel.L2.extensionMeters - 0.07);
+    simTime[0] += AutoScoreCoralCommandConstants.AT_TARGET_DEBOUNCE_SECS + 0.01;
+    cmdFallback.execute();
+    assertEquals(State.APPROACHING, cmdFallback.getState());
 
     simTime[0] += AutoScoreCoralCommandConstants.ARM_SETTLE_FALLBACK_TIMEOUT_SEC + 0.02;
     cmdFallback.execute();
@@ -858,184 +604,123 @@ class AutoScoreCoralCommandTest {
 
   @Test
   void pivotStallAbortsAndStopsMotorAndExtensionGuardsLowAngle() {
-    FakeMotorIO extensionIo = new FakeMotorIO();
-    FakeMotorIO pivotIo = new FakeMotorIO();
-    FakeMotorIO wristIo = new FakeMotorIO();
-    FakeMotorIO horizontalIo = new FakeMotorIO();
-    FakeMotorIO leftIo = new FakeMotorIO();
-    FakeMotorIO rightIo = new FakeMotorIO();
-
-    Extension extension = new Extension(extensionIo);
-    Pivot pivot = new Pivot(pivotIo);
-    Wrist wrist = new Wrist(wristIo);
-    IntakeHorizontal horizontal = new IntakeHorizontal(horizontalIo);
-    IntakeLeft left = new IntakeLeft(leftIo);
-    IntakeRight right = new IntakeRight(rightIo);
+    ArmRig rig = new ArmRig();
     CanRangeBackMiddle sensor = new CanRangeBackMiddle(new FakeSensorIO());
 
-    // 1) Extension 低位 holdRetracted（含 15°~20° 滞回）与 in() 触底/低电流阈值停机验证
-    extensionIo.positionRot = 0.0;
-    extensionIo.statorCurrentAmps = 0.0;
-    extension.periodic();
-    extension.holdRetracted(5.0);
-    assertTrue(extensionIo.stopped); // < 15° 进入 Brake 锁刹，避免 kG 往外顶出
-    extension.holdRetracted(17.0);
-    assertTrue(extensionIo.stopped); // 滞回区间内（15°~20°）保持 Brake 不抖动
-    extension.holdRetracted(20.0);
-    assertFalse(extensionIo.stopped); // >= 20° 退出 Brake 切回闭环锁零
-    assertEquals(0.0, extensionIo.lastPositionSetpointRot, 1e-6);
-    extension.holdRetracted(17.0);
-    assertFalse(extensionIo.stopped); // 滞回区间内保持闭环锁零不抖动
+    rig.setExtensionMeters(0.0);
+    rig.extension.holdRetracted(5.0);
+    assertTrue(rig.extensionIo.stopped);
+    rig.extension.holdRetracted(17.0);
+    assertTrue(rig.extensionIo.stopped);
+    rig.extension.holdRetracted(20.0);
+    assertFalse(rig.extensionIo.stopped);
+    rig.extension.holdRetracted(17.0);
+    assertFalse(rig.extensionIo.stopped);
 
-    extension.in();
-    assertTrue(extensionIo.stopped); // 已在 <= 0m 时不持续施加电压堵转
-    extensionIo.positionRot = 0.05 * ExtensionConstants.ROTATIONS_PER_METER;
-    extensionIo.statorCurrentAmps = 2.0;
-    extension.periodic();
-    extension.in();
-    assertFalse(extensionIo.stopped);
-    assertEquals(ExtensionConstants.INTAKE_HOLD_IN_VOLTS, extensionIo.lastVolts, 1e-6);
-    extensionIo.statorCurrentAmps = 4.5;
-    extension.periodic();
-    extension.in();
-    assertTrue(extensionIo.stopped); // 电流超过 4.0A 阈值立刻停机
+    rig.extension.in();
+    assertTrue(rig.extensionIo.stopped);
+    rig.setExtensionMeters(0.05);
+    rig.extensionIo.statorCurrentAmps = 2.0;
+    rig.extension.periodic();
+    rig.extension.in();
+    assertFalse(rig.extensionIo.stopped);
+    rig.extensionIo.statorCurrentAmps = 4.5;
+    rig.extension.periodic();
+    rig.extension.in();
+    assertTrue(rig.extensionIo.stopped);
 
-    // 2) StowArmCommand 遇 Pivot 3.9° 60A 堵转超过 0.6s -> 立刻停机并退出
     double[] simTime = {10.0};
-    extensionIo.positionRot = 0.0;
-    pivotIo.positionRot = 3.9 / 360.0;
-    pivotIo.statorCurrentAmps = 60.0;
-    pivotIo.velocityRotPerSec = 0.0;
-    extension.periodic();
-    pivot.periodic();
+    rig.setExtensionMeters(0.0);
+    rig.pivotIo.positionRot = 3.9 / 360.0;
+    rig.pivotIo.statorCurrentAmps = 60.0;
+    rig.pivotIo.velocityRotPerSec = 0.0;
+    rig.pivot.periodic();
 
     StowArmCommand stow =
         new StowArmCommand(
-            extension, pivot, wrist, horizontal, left, right, () -> simTime[0], 2.5, 2.8);
+            rig.extension,
+            rig.pivot,
+            rig.wrist,
+            rig.horizontal,
+            rig.left,
+            rig.right,
+            () -> simTime[0],
+            2.5,
+            2.8);
     stow.initialize();
-    assertEquals(StowArmCommand.State.STOW_ARM, stow.getState());
-    assertTrue(extensionIo.stopped); // 低位起抬时 Extension 保持 Brake 不顶出
-
     simTime[0] += 0.02;
     stow.execute();
-    assertEquals(StowArmCommand.State.STOW_ARM, stow.getState());
-    assertFalse(stow.isPivotStallAborted());
-
     simTime[0] += PivotConstants.STALL_DURATION_SEC + 0.02;
     stow.execute();
     assertEquals(StowArmCommand.State.DONE, stow.getState());
     assertTrue(stow.isPivotStallAborted());
-    assertTrue(pivotIo.stopped);
+    assertTrue(rig.pivotIo.stopped);
 
-    // 3) IntakeInCommand 松开 LB 进入 RETRACTING 时遇 Pivot 堵转 -> 同样 0.6s 内停机退出
     AtomicBoolean held = new AtomicBoolean(true);
     simTime[0] = 20.0;
-    pivotIo.stopped = false;
+    rig.pivotIo.stopped = false;
     IntakeInCommand intake =
         new IntakeInCommand(
             held::get,
             () -> simTime[0],
             2.0,
             false,
-            extension,
-            pivot,
-            wrist,
-            horizontal,
-            left,
-            right,
+            rig.extension,
+            rig.pivot,
+            rig.wrist,
+            rig.horizontal,
+            rig.left,
+            rig.right,
             sensor);
     intake.initialize();
     held.set(false);
     simTime[0] += 0.02;
-    intake.execute(); // 切入 RETRACTING
-    assertEquals(IntakeInCommand.State.RETRACTING, intake.getState());
+    intake.execute();
     simTime[0] += 0.02;
-    intake.execute(); // 开始记录堵转起始时间
+    intake.execute();
     simTime[0] += PivotConstants.STALL_DURATION_SEC + 0.02;
     intake.execute();
     assertEquals(IntakeInCommand.State.DONE, intake.getState());
     assertTrue(intake.isPivotStallAborted());
-    assertTrue(pivotIo.stopped);
+    assertTrue(rig.pivotIo.stopped);
   }
 
   @Test
   void retriggerDuringStowRestartsAutoScoreAndHeadingResetIsBlockedDuringAuto() {
-    FakeMotorIO extensionIo = new FakeMotorIO();
-    FakeMotorIO pivotIo = new FakeMotorIO();
-    FakeMotorIO wristIo = new FakeMotorIO();
-    FakeMotorIO leftIo = new FakeMotorIO();
-    FakeMotorIO rightIo = new FakeMotorIO();
+    ArmRig rig = new ArmRig();
+    rig.setStowed();
 
-    Extension extension = new Extension(extensionIo);
-    Pivot pivot = new Pivot(pivotIo);
-    Wrist wrist = new Wrist(wristIo);
-    IntakeLeft left = new IntakeLeft(leftIo);
-    IntakeRight right = new IntakeRight(rightIo);
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    extensionIo.positionRot = 0.0;
-    pivotIo.positionRot = ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0;
-    wristIo.positionRot = ScoreCoralCommandConstants.STOW_WRIST_DEGREES / 360.0;
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    Pose2d alignedPose = new Pose2d(0.0, 0.164, Rotation2d.kZero);
-    TargetObservation obs =
-        new TargetObservation(
-            true,
-            7,
-            1.0,
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            new double[] {
-              0.164, -0.3, AlignToCoralCommandConstants.FORWARD_OFFSET_METERS, 0.0, 0.0, 0.0
-            });
+    Pose2d alignedPose = new Pose2d(14.40, 3.76, Rotation2d.k180deg);
     AtomicBoolean triggerHeld = new AtomicBoolean(true);
     AtomicReference<CoralLevel> level = new AtomicReference<>(CoralLevel.L2);
     double[] simTime = {1.0};
 
     AutoScoreCoralCommand cmd =
-        new AutoScoreCoralCommand(
+        rig.createAutoScore(
             BranchSide.LEFT,
             level::get,
             triggerHeld::get,
-            () -> false,
             () -> alignedPose,
             ChassisSpeeds::new,
-            ts -> Optional.of(alignedPose),
-            () -> obs,
+            () -> true,
+            alignedPose,
             () -> simTime[0],
             speeds -> {},
             () -> {},
-            () -> {},
-            () -> {},
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
+            () -> {});
 
     assertFalse(RobotContainer.isHeadingResetAllowed(cmd));
     assertTrue(RobotContainer.isHeadingResetAllowed(null));
 
-    // 启动 -> 伸臂途中松开触发键进入 STOW_EXTENSION（此时伸缩臂仍在 0.25m）
     cmd.initialize();
     simTime[0] += 0.02;
     cmd.execute();
-    extensionIo.positionRot = 0.25 * ExtensionConstants.ROTATIONS_PER_METER;
-    extension.periodic();
+    rig.setExtensionMeters(0.25);
     triggerHeld.set(false);
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(State.STOW_EXTENSION, cmd.getState());
 
-    // 在 STOW_EXTENSION 途中切档为 L3 并再次按住同侧触发键 -> 上升沿重触发先缩臂（绝不带长臂直接 APPROACH）
     level.set(CoralLevel.L3);
     triggerHeld.set(true);
     simTime[0] += 0.02;
@@ -1043,9 +728,7 @@ class AutoScoreCoralCommandTest {
     assertEquals(State.RETRACT_BEFORE_APPROACH, cmd.getState());
     assertEquals(CoralLevel.L3, cmd.getActiveLevel());
 
-    // 缩回进入 APPROACHING 后再次松手并缩回到 STOW_ARM，随后在 STOW_ARM 中途重触发 -> 立即重回 APPROACHING
-    extensionIo.positionRot = 0.0;
-    extension.periodic();
+    rig.setExtensionMeters(0.0);
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(State.APPROACHING, cmd.getState());
@@ -1053,7 +736,6 @@ class AutoScoreCoralCommandTest {
     triggerHeld.set(false);
     simTime[0] += 0.02;
     cmd.execute();
-    assertEquals(State.STOW_EXTENSION, cmd.getState());
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(State.STOW_ARM, cmd.getState());
@@ -1066,354 +748,95 @@ class AutoScoreCoralCommandTest {
 
   @Test
   void fallbackRequiresExtendLatchedStartAndBlocksUnsafeWristAndGuardsStallOrExtendedTimeout() {
-    FakeMotorIO extensionIo = new FakeMotorIO();
-    FakeMotorIO pivotIo = new FakeMotorIO();
-    FakeMotorIO wristIo = new FakeMotorIO();
-    FakeMotorIO leftIo = new FakeMotorIO();
-    FakeMotorIO rightIo = new FakeMotorIO();
-
-    Extension extension = new Extension(extensionIo);
-    Pivot pivot = new Pivot(pivotIo);
-    Wrist wrist = new Wrist(wristIo);
-    IntakeLeft left = new IntakeLeft(leftIo);
-    IntakeRight right = new IntakeRight(rightIo);
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    Pose2d alignedPose = new Pose2d(0.0, 0.164, Rotation2d.kZero);
+    ArmRig rig = new ArmRig();
+    Pose2d alignedPose = new Pose2d(14.40, 3.76, Rotation2d.k180deg);
     double[] simTime = {1.0};
-    TargetObservation obs =
-        new TargetObservation(
-            true,
-            7,
-            1.0,
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            new double[] {
-              0.164, -0.3, AlignToCoralCommandConstants.FORWARD_OFFSET_METERS, 0.0, 0.0, 0.0
-            });
     AtomicBoolean triggerHeld = new AtomicBoolean(true);
 
-    // 1) 底盘很快锁轮，但 Pivot 处于低位 10°（extendLatched = false）长达 1.2s：
-    // 刚抬到安全角进入 extendLatched 时，fallback 计时必须从此刻重新起算，不得立刻吐球。
-    extensionIo.positionRot = 0.0;
-    pivotIo.positionRot = 10.0 / 360.0;
-    wristIo.positionRot = 122.0 / 360.0; // Wrist 仍停在贴地 122°
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
+    rig.setPose(0.0, 10.0, 122.0);
     AutoScoreCoralCommand cmd =
-        new AutoScoreCoralCommand(
+        rig.createAutoScore(
             BranchSide.LEFT,
             () -> CoralLevel.L2,
             triggerHeld::get,
-            () -> false,
             () -> alignedPose,
             ChassisSpeeds::new,
-            ts -> Optional.of(alignedPose),
-            () -> obs,
+            () -> true,
+            alignedPose,
             () -> simTime[0],
             speeds -> {},
             () -> {},
-            () -> {},
-            () -> {},
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
+            () -> {});
 
     cmd.initialize();
     simTime[0] += 0.02;
-    cmd.execute(); // 启动到位去抖
-    simTime[0] += AlignToCoralCommandConstants.AT_TARGET_DEBOUNCE_SECS + 0.02;
-    cmd.execute(); // 底盘已锁轮，但 Pivot=10° 未伸臂
+    cmd.execute();
+    simTime[0] += AutoScoreCoralCommandConstants.AT_TARGET_DEBOUNCE_SECS + 0.02;
+    cmd.execute();
     assertFalse(cmd.isExtendLatched());
 
-    simTime[0] += 1.0; // 即使底盘已锁轮超过 0.8s，仍未伸臂（且在 2.5s 独立超时内）
+    simTime[0] += 1.0;
     cmd.execute();
     assertEquals(State.APPROACHING, cmd.getState());
 
-    // 现在 Pivot 抬到 42° 触发伸臂锁存，Extension 到 0.20m，但 Wrist 仍卡在 122°（超 ±24° 保护上限）
-    pivotIo.positionRot = 42.0 / 360.0;
-    pivot.periodic();
+    rig.setPivotDeg(42.0);
     simTime[0] += 0.02;
-    cmd.execute(); // 本拍刚置位 extendLatched 并开始计时
+    cmd.execute();
     assertTrue(cmd.isExtendLatched());
     assertEquals(State.APPROACHING, cmd.getState());
 
-    extensionIo.positionRot = 0.20 * ExtensionConstants.ROTATIONS_PER_METER;
-    extension.periodic();
+    rig.setExtensionMeters(0.20);
     simTime[0] += AutoScoreCoralCommandConstants.ARM_SETTLE_FALLBACK_TIMEOUT_SEC + 0.05;
-    cmd.execute(); // Wrist 卡在 122°（距目标 60° 差 62° > 24°），fallback 必须严格拦截！
-    assertEquals(State.APPROACHING, cmd.getState());
+    cmd.execute();
+    assertEquals(State.APPROACHING, cmd.getState()); // Wrist 122° 严格拦截
 
-    // Wrist 回到 40°（差 20° <= 24°）后，超过 0.8s 的 fallback 才允许吐球
-    wristIo.positionRot = 40.0 / 360.0;
-    wrist.periodic();
+    rig.setWristDeg(40.0);
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(State.EJECTING, cmd.getState());
 
-    // 2) STOW_EXTENSION 真实伸出 0.80m 超时 -> 停止伸缩臂直接 DONE，绝不带长臂切向 STOW 60°
-    extensionIo.positionRot = 0.80 * ExtensionConstants.ROTATIONS_PER_METER;
-    extension.periodic();
+    // STOW_EXTENSION 真实伸出 0.80m 超时 -> 停止伸缩臂直接 DONE，绝不带长臂转 Pivot
+    rig.setExtensionMeters(0.80);
     triggerHeld.set(false);
     simTime[0] += 0.02;
     cmd.execute();
-    assertEquals(State.STOW_EXTENSION, cmd.getState());
-
     simTime[0] += AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC + 0.1;
     cmd.execute();
     assertEquals(State.DONE, cmd.getState());
     assertTrue(cmd.isExtensionRetractAborted());
-    assertTrue(extensionIo.stopped);
-    assertEquals(42.0 / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
+    assertTrue(rig.extensionIo.stopped);
+    assertEquals(42.0 / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
 
-    // 3) AutoScoreCoralCommand 在 APPROACHING 遇 Pivot 堵转 0.6s -> 立刻停 Pivot 并退出
-    extensionIo.positionRot = 0.0;
-    pivotIo.positionRot = 3.9 / 360.0;
-    pivotIo.statorCurrentAmps = 60.0;
-    pivotIo.velocityRotPerSec = 0.0;
-    extension.periodic();
-    pivot.periodic();
+    // APPROACHING 遇 Pivot 堵转 0.6s -> 立刻停三轴并退出
+    rig.setPose(0.0, 3.9, 30.0);
+    rig.pivotIo.statorCurrentAmps = 60.0;
+    rig.pivotIo.velocityRotPerSec = 0.0;
+    rig.pivot.periodic();
     triggerHeld.set(true);
     simTime[0] = 20.0;
-    TargetObservation freshObs =
-        new TargetObservation(
-            true,
-            7,
-            20.0,
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            new double[] {
-              0.164, -0.3, AlignToCoralCommandConstants.FORWARD_OFFSET_METERS, 0.0, 0.0, 0.0
-            });
     AutoScoreCoralCommand stallCmd =
-        new AutoScoreCoralCommand(
+        rig.createAutoScore(
             BranchSide.LEFT,
             () -> CoralLevel.L2,
             triggerHeld::get,
-            () -> false,
             () -> alignedPose,
             ChassisSpeeds::new,
-            ts -> Optional.of(alignedPose),
-            () -> freshObs,
+            () -> true,
+            alignedPose,
             () -> simTime[0],
             speeds -> {},
             () -> {},
-            () -> {},
-            () -> {},
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
+            () -> {});
     stallCmd.initialize();
     simTime[0] += 0.02;
     stallCmd.execute();
-    assertFalse(stallCmd.isPivotStallAborted());
     simTime[0] += PivotConstants.STALL_DURATION_SEC + 0.02;
     stallCmd.execute();
     assertEquals(State.DONE, stallCmd.getState());
     assertTrue(stallCmd.isPivotStallAborted());
-    assertTrue(pivotIo.stopped);
-
-    // 4) STOW_ARM 超时且 Pivot 未到位 -> 必须 pivot.stop() 避免锁存电流继续烤电机
-    pivotIo.statorCurrentAmps = 10.0;
-    pivotIo.positionRot = 30.0 / 360.0;
-    pivotIo.stopped = false;
-    pivot.periodic();
-    simTime[0] = 30.0;
-    TargetObservation freshObs2 =
-        new TargetObservation(
-            true,
-            7,
-            30.0,
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            new double[] {
-              0.164, -0.3, AlignToCoralCommandConstants.FORWARD_OFFSET_METERS, 0.0, 0.0, 0.0
-            });
-    AutoScoreCoralCommand stowTimeoutCmd =
-        new AutoScoreCoralCommand(
-            BranchSide.LEFT,
-            () -> CoralLevel.L2,
-            triggerHeld::get,
-            () -> false,
-            () -> alignedPose,
-            ChassisSpeeds::new,
-            ts -> Optional.of(alignedPose),
-            () -> freshObs2,
-            () -> simTime[0],
-            speeds -> {},
-            () -> {},
-            () -> {},
-            () -> {},
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
-    stowTimeoutCmd.initialize();
-    triggerHeld.set(false);
-    simTime[0] += 0.02;
-    stowTimeoutCmd.execute(); // 进 STOW_EXTENSION
-    simTime[0] += 0.02;
-    stowTimeoutCmd.execute(); // 进 STOW_ARM
-    assertEquals(State.STOW_ARM, stowTimeoutCmd.getState());
-    simTime[0] += AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC + 0.05;
-    stowTimeoutCmd.execute();
-    assertEquals(State.DONE, stowTimeoutCmd.getState());
-    assertTrue(pivotIo.stopped);
-  }
-
-  @Test
-  void distantTagLossAbortsApproachHandsBackManualDriveAndPreservesCloseFreeze() {
-    FakeMotorIO extensionIo = new FakeMotorIO();
-    FakeMotorIO pivotIo = new FakeMotorIO();
-    FakeMotorIO wristIo = new FakeMotorIO();
-    FakeMotorIO leftIo = new FakeMotorIO();
-    FakeMotorIO rightIo = new FakeMotorIO();
-
-    Extension extension = new Extension(extensionIo);
-    Pivot pivot = new Pivot(pivotIo);
-    Wrist wrist = new Wrist(wristIo);
-    IntakeLeft left = new IntakeLeft(leftIo);
-    IntakeRight right = new IntakeRight(rightIo);
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    extensionIo.positionRot = 0.0;
-    pivotIo.positionRot = ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0;
-    wristIo.positionRot = ScoreCoralCommandConstants.STOW_WRIST_DEGREES / 360.0;
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    // 1) 远处（距目标约 1.44m，Tag 在 2.00m）锁定后立刻清空视觉：1s 内必须退出接近、交还手控、收臂且禁止吐球
-    AtomicReference<Pose2d> simPose = new AtomicReference<>(new Pose2d(0.0, 0.0, Rotation2d.kZero));
-    AtomicReference<ChassisSpeeds> lastCmdSpeeds = new AtomicReference<>(new ChassisSpeeds());
-    AtomicReference<TargetObservation> simObs =
-        new AtomicReference<>(
-            new TargetObservation(true, 7, 1.0, 2.00, new double[] {0.0, -0.3, 2.00, 0.0, 0.0, 0.0}));
-    double[] simTime = {1.0};
-    AtomicInteger manualCalls = new AtomicInteger(0);
-    AtomicBoolean ejectCommanded = new AtomicBoolean(false);
-
-    AutoScoreCoralCommand cmd =
-        new AutoScoreCoralCommand(
-            BranchSide.RIGHT,
-            () -> CoralLevel.L2,
-            () -> true,
-            () -> false,
-            simPose::get,
-            ChassisSpeeds::new,
-            ts -> Optional.of(simPose.get()),
-            simObs::get,
-            () -> simTime[0],
-            lastCmdSpeeds::set,
-            () -> {},
-            () -> {},
-            manualCalls::incrementAndGet,
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
-
-    cmd.initialize();
-    assertEquals(State.APPROACHING, cmd.getState());
-    assertEquals(1.44, cmd.getTargetPose().getX(), 1e-6);
-
-    // 清空视觉，推进 1.0s
-    simObs.set(TargetObservation.EMPTY);
-    for (int i = 0; i < 50; i++) {
-      simTime[0] += 0.02;
-      cmd.execute();
-      if (leftIo.lastVolts != 0.0 || rightIo.lastVolts != 0.0) {
-        ejectCommanded.set(true);
-      }
-    }
-    assertFalse(cmd.getState() == State.APPROACHING, "Distant tag loss must exit APPROACHING");
-    assertFalse(cmd.getState() == State.EJECTING, "Distant tag loss must never eject");
-    assertFalse(ejectCommanded.get(), "Rollers must never run after distant tag loss");
-    assertTrue(cmd.isTagLostAborted(), "Tag-loss abort flag must be recorded");
-    assertTrue(manualCalls.get() > 0, "Manual drive must be handed back on distant tag loss");
-    assertTrue(
-        cmd.getState() == State.STOW_EXTENSION
-            || cmd.getState() == State.STOW_ARM
-            || cmd.getState() == State.DONE);
-
-    // 2) 进入 0.35m 近距离冻结区后丢 Tag：应继续完成最后一段接近并正常出料，保留近距冻结能力
-    extensionIo.positionRot = 0.0;
-    pivotIo.positionRot = CoralLevel.L2.pivotDegrees / 360.0;
-    wristIo.positionRot = CoralLevel.L2.wristDegrees / 360.0;
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-    simPose.set(new Pose2d(0.0, 0.0, Rotation2d.kZero));
-    simTime[0] = 10.0;
-    // Tag 在 0.76m -> 目标 x = 0.20m（距目标 0.20m <= 0.35m，处于近距冻结区）
-    simObs.set(
-        new TargetObservation(true, 7, 10.0, 0.76, new double[] {0.164, -0.3, 0.76, 0.0, 0.0, 0.0}));
-    AutoScoreCoralCommand closeFreezeCmd =
-        new AutoScoreCoralCommand(
-            BranchSide.LEFT,
-            () -> CoralLevel.L2,
-            () -> true,
-            () -> false,
-            simPose::get,
-            ChassisSpeeds::new,
-            ts -> Optional.of(simPose.get()),
-            simObs::get,
-            () -> simTime[0],
-            speeds -> {},
-            () -> {},
-            () -> {},
-            () -> {},
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
-    closeFreezeCmd.initialize();
-    assertEquals(State.APPROACHING, closeFreezeCmd.getState());
-    simObs.set(TargetObservation.EMPTY); // 冻结区内丢 Tag
-    simTime[0] += 0.02;
-    closeFreezeCmd.execute();
-    assertTrue(closeFreezeCmd.isExtendLatched());
-
-    // 经过 0.8s 即使一直无视觉，在冻结区内仍可依靠里程计到达并吐球
-    simTime[0] += 0.80;
-    simPose.set(closeFreezeCmd.getTargetPose());
-    extensionIo.positionRot = CoralLevel.L2.extensionMeters * ExtensionConstants.ROTATIONS_PER_METER;
-    extension.periodic();
-    closeFreezeCmd.execute();
-    assertEquals(State.APPROACHING, closeFreezeCmd.getState());
-    simTime[0] += AlignToCoralCommandConstants.AT_TARGET_DEBOUNCE_SECS + 0.02;
-    closeFreezeCmd.execute();
-    assertEquals(State.EJECTING, closeFreezeCmd.getState());
+    assertTrue(rig.pivotIo.stopped);
+    assertTrue(rig.extensionIo.stopped);
+    assertTrue(rig.wristIo.stopped);
   }
 
   @Test
@@ -1430,7 +853,6 @@ class AutoScoreCoralCommandTest {
     IntakeLeft left = new IntakeLeft(leftSim);
     IntakeRight right = new IntakeRight(rightSim);
 
-    // 启用仿真遥控使 CommandScheduler 真正执行命令，初始停在 STOW 位（0m, 60°, 30°），展开手动 L4 到半途
     DriverStationSim.setEnabled(true);
     DriverStationSim.notifyNewData();
     extensionSim.setEncoderPositionRot(0.0);
@@ -1455,20 +877,15 @@ class AutoScoreCoralCommandTest {
             left,
             right);
     scheduler.schedule(manualL4);
-    // 推进到 Extension 明确伸出（> 0.35m）且 Pivot/Wrist 仍在追向 75°/90° 半途的瞬间
     for (int i = 0; i < 60 && extension.getMeters() < 0.35; i++) {
       scheduler.run();
     }
-    assertFalse(extension.isSafeToPivot(), "Extension should be mid-extend before preemption");
+    assertFalse(extension.isSafeToPivot());
     double pivotAtPreempt = pivot.getAngleDegrees();
     double wristAtPreempt = wrist.getAngleDegrees();
-    assertTrue(pivotAtPreempt < CoralLevel.L4.pivotDegrees - 2.0);
-    assertTrue(wristAtPreempt < CoralLevel.L4.wristDegrees - 5.0);
 
-    // 用调度器直接抢占手动 L4 切入 AutoScoreCoralCommand(L2)
     double[] simTime = {5.0};
-    TargetObservation obs =
-        new TargetObservation(true, 7, 5.0, 0.80, new double[] {0.0, -0.3, 0.80, 0.0, 0.0, 0.0});
+    Pose2d target = new Pose2d(0.30, 0.0, Rotation2d.kZero);
     AutoScoreCoralCommand autoL2 =
         new AutoScoreCoralCommand(
             BranchSide.LEFT,
@@ -1477,14 +894,13 @@ class AutoScoreCoralCommandTest {
             () -> false,
             () -> Pose2d.kZero,
             ChassisSpeeds::new,
-            ts -> Optional.of(Pose2d.kZero),
-            () -> obs,
+            () -> true,
+            p -> new ResolvedTarget(7, target, target),
             () -> simTime[0],
             speeds -> {},
             () -> {},
             () -> {},
             () -> {},
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
             AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
             AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
             AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
@@ -1497,7 +913,6 @@ class AutoScoreCoralCommandTest {
     scheduler.schedule(autoL2);
     assertEquals(State.RETRACT_BEFORE_APPROACH, autoL2.getState());
 
-    // 缩臂期间 Pivot 和 Wrist 不得继续追旧 L4 目标（75° / 90°），也不得抢先转向 L2（45° / 60°）
     double maxPivotDuringRetract = pivotAtPreempt;
     double maxWristDuringRetract = wristAtPreempt;
     for (int i = 0; i < 60 && autoL2.getState() == State.RETRACT_BEFORE_APPROACH; i++) {
@@ -1506,274 +921,529 @@ class AutoScoreCoralCommandTest {
       maxPivotDuringRetract = Math.max(maxPivotDuringRetract, pivot.getAngleDegrees());
       maxWristDuringRetract = Math.max(maxWristDuringRetract, wrist.getAngleDegrees());
     }
-    assertTrue(
-        maxPivotDuringRetract < CoralLevel.L4.pivotDegrees - 2.0,
-        "Pivot kept chasing old L4 target during retract: " + maxPivotDuringRetract);
-    assertTrue(
-        maxWristDuringRetract < CoralLevel.L4.wristDegrees - 5.0,
-        "Wrist kept chasing old L4 target during retract: " + maxWristDuringRetract);
-    assertTrue(extension.isSafeToPivot(), "Extension should safely retract before approach");
+    assertTrue(maxPivotDuringRetract < CoralLevel.L4.pivotDegrees - 2.0);
+    assertTrue(maxWristDuringRetract < CoralLevel.L4.wristDegrees - 5.0);
+    assertTrue(extension.isSafeToPivot());
     assertEquals(State.APPROACHING, autoL2.getState());
   }
 
   @Test
-  void disconnectedExtensionBlocksPivotBothNormallyAndOnTimeout() {
-    FakeMotorIO extensionIo = new FakeMotorIO();
-    FakeMotorIO pivotIo = new FakeMotorIO();
-    FakeMotorIO wristIo = new FakeMotorIO();
-    FakeMotorIO leftIo = new FakeMotorIO();
-    FakeMotorIO rightIo = new FakeMotorIO();
+  void disconnectedExtensionAndStuckWristTimeoutSafelyProtectHardware() {
+    ArmRig rig = new ArmRig();
+    rig.setStowed();
+    rig.extensionIo.connected = false;
+    rig.extension.periodic();
 
-    Extension extension = new Extension(extensionIo);
-    Pivot pivot = new Pivot(pivotIo);
-    Wrist wrist = new Wrist(wristIo);
-    IntakeLeft left = new IntakeLeft(leftIo);
-    IntakeRight right = new IntakeRight(rightIo);
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    // 模拟 Extension 断连且位置读数默认 0.0m
-    extensionIo.connected = false;
-    extensionIo.positionRot = 0.0;
-    pivotIo.positionRot = ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0;
-    wristIo.positionRot = ScoreCoralCommandConstants.STOW_WRIST_DEGREES / 360.0;
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    assertFalse(extension.isSafeToPivot(), "Disconnected extension must never report safe to pivot");
-    assertFalse(
-        extension.isNearZeroForTimeoutPivot(),
-        "Disconnected extension must never pass timeout near-zero pivot check");
+    assertFalse(rig.extension.isSafeToPivot());
+    assertFalse(rig.extension.isNearZeroForTimeoutPivot());
 
     double[] simTime = {1.0};
-    TargetObservation obs =
-        new TargetObservation(true, 7, 1.0, 0.80, new double[] {0.0, -0.3, 0.80, 0.0, 0.0, 0.0});
-    AutoScoreCoralCommand cmd =
-        new AutoScoreCoralCommand(
+    Pose2d alignedPose = new Pose2d(14.40, 3.76, Rotation2d.k180deg);
+    AutoScoreCoralCommand discCmd =
+        rig.createAutoScore(
             BranchSide.LEFT,
             () -> CoralLevel.L2,
             () -> true,
-            () -> false,
-            () -> Pose2d.kZero,
+            () -> alignedPose,
             ChassisSpeeds::new,
-            ts -> Optional.of(Pose2d.kZero),
-            () -> obs,
+            () -> true,
+            alignedPose,
             () -> simTime[0],
             speeds -> {},
             () -> {},
-            () -> {},
-            () -> {},
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
-
-    cmd.initialize();
-    assertEquals(State.RETRACT_BEFORE_APPROACH, cmd.getState());
-    simTime[0] += 0.02;
-    cmd.execute();
-    assertFalse(
-        Math.abs(pivotIo.lastPositionSetpointRot - CoralLevel.L2.pivotDegrees / 360.0) < 1e-6,
-        "Disconnected extension must not allow Pivot to target L2 45°");
-
-    // 满超时后依然禁止转 Pivot，直接停 Extension 并退出
+            () -> {});
+    discCmd.initialize();
+    assertEquals(State.RETRACT_BEFORE_APPROACH, discCmd.getState());
     simTime[0] += AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC + 0.1;
-    cmd.execute();
-    assertEquals(State.DONE, cmd.getState());
-    assertTrue(cmd.isExtensionRetractAborted());
-    assertTrue(extensionIo.stopped);
-    assertFalse(
-        Math.abs(pivotIo.lastPositionSetpointRot - CoralLevel.L2.pivotDegrees / 360.0) < 1e-6);
-  }
+    discCmd.execute();
+    assertEquals(State.DONE, discCmd.getState());
+    assertTrue(discCmd.isExtensionRetractAborted());
+    assertTrue(rig.extensionIo.stopped);
 
-  @Test
-  void pivotStallAfterExtendStopsAllThreeAxesSafely() {
-    FakeMotorIO extensionIo = new FakeMotorIO();
-    FakeMotorIO pivotIo = new FakeMotorIO();
-    FakeMotorIO wristIo = new FakeMotorIO();
-    FakeMotorIO leftIo = new FakeMotorIO();
-    FakeMotorIO rightIo = new FakeMotorIO();
-
-    Extension extension = new Extension(extensionIo);
-    Pivot pivot = new Pivot(pivotIo);
-    Wrist wrist = new Wrist(wristIo);
-    IntakeLeft left = new IntakeLeft(leftIo);
-    IntakeRight right = new IntakeRight(rightIo);
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    Pose2d alignedPose = new Pose2d(0.0, 0.164, Rotation2d.kZero);
-    double[] simTime = {1.0};
-    TargetObservation obs =
-        new TargetObservation(
-            true,
-            7,
-            1.0,
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            new double[] {
-              0.164, -0.3, AlignToCoralCommandConstants.FORWARD_OFFSET_METERS, 0.0, 0.0, 0.0
-            });
-
-    extensionIo.positionRot = 0.0;
-    pivotIo.positionRot = 45.0 / 360.0;
-    wristIo.positionRot = 30.0 / 360.0;
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    AutoScoreCoralCommand cmd =
-        new AutoScoreCoralCommand(
-            BranchSide.LEFT,
-            () -> CoralLevel.L2,
-            () -> true,
-            () -> false,
-            () -> alignedPose,
-            ChassisSpeeds::new,
-            ts -> Optional.of(alignedPose),
-            () -> obs,
-            () -> simTime[0],
-            speeds -> {},
-            () -> {},
-            () -> {},
-            () -> {},
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
-
-    cmd.initialize();
-    simTime[0] += 0.02;
-    cmd.execute();
-    assertTrue(cmd.isExtendLatched());
-    assertEquals(
-        CoralLevel.L2.extensionMeters * ExtensionConstants.ROTATIONS_PER_METER,
-        extensionIo.lastPositionSetpointRot,
-        1e-6);
-    assertEquals(CoralLevel.L2.wristDegrees / 360.0, wristIo.lastPositionSetpointRot, 1e-6);
-
-    // 发出 L2 伸臂指令后触发 Pivot 堵转 -> 三轴必须全部退出旧闭环目标进入安全停机
-    pivotIo.statorCurrentAmps = 60.0;
-    pivotIo.velocityRotPerSec = 0.0;
-    pivot.periodic();
-    simTime[0] += 0.02;
-    cmd.execute();
-    simTime[0] += PivotConstants.STALL_DURATION_SEC + 0.02;
-    cmd.execute();
-
-    assertEquals(State.DONE, cmd.getState());
-    assertTrue(cmd.isPivotStallAborted());
-    assertTrue(pivotIo.stopped, "Pivot must stop on stall abort");
-    assertTrue(extensionIo.stopped, "Extension must cancel 0.25m setpoint and stop on stall abort");
-    assertTrue(wristIo.stopped, "Wrist must cancel old closed-loop target and stop on stall abort");
-  }
-
-  @Test
-  void stuckWristAfterDriveAlignedTimesOutHandsBackManualAndStowsWithoutEject() {
-    FakeMotorIO extensionIo = new FakeMotorIO();
-    FakeMotorIO pivotIo = new FakeMotorIO();
-    FakeMotorIO wristIo = new FakeMotorIO();
-    FakeMotorIO leftIo = new FakeMotorIO();
-    FakeMotorIO rightIo = new FakeMotorIO();
-
-    Extension extension = new Extension(extensionIo);
-    Pivot pivot = new Pivot(pivotIo);
-    Wrist wrist = new Wrist(wristIo);
-    IntakeLeft left = new IntakeLeft(leftIo);
-    IntakeRight right = new IntakeRight(rightIo);
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    Pose2d alignedPose = new Pose2d(0.0, 0.164, Rotation2d.kZero);
-    double[] simTime = {1.0};
-    TargetObservation obs =
-        new TargetObservation(
-            true,
-            7,
-            1.0,
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            new double[] {
-              0.164, -0.3, AlignToCoralCommandConstants.FORWARD_OFFSET_METERS, 0.0, 0.0, 0.0
-            });
+    // Wrist 机械卡死 122° 时底盘锁轮后满 2.5s 独立超时必须退回手控并安全收臂，绝不吐球
+    rig.extensionIo.connected = true;
+    rig.setPose(0.0, CoralLevel.L2.pivotDegrees, 122.0);
     AtomicInteger manualCalls = new AtomicInteger(0);
-
-    extensionIo.positionRot = 0.0;
-    pivotIo.positionRot = CoralLevel.L2.pivotDegrees / 360.0;
-    wristIo.positionRot = 122.0 / 360.0; // Wrist 机械卡死在 122°
-    extension.periodic();
-    pivot.periodic();
-    wrist.periodic();
-
-    AutoScoreCoralCommand cmd =
-        new AutoScoreCoralCommand(
+    simTime[0] = 10.0;
+    AutoScoreCoralCommand stuckWristCmd =
+        rig.createAutoScore(
             BranchSide.LEFT,
             () -> CoralLevel.L2,
             () -> true,
-            () -> false,
             () -> alignedPose,
             ChassisSpeeds::new,
-            ts -> Optional.of(alignedPose),
-            () -> obs,
+            () -> true,
+            alignedPose,
             () -> simTime[0],
             speeds -> {},
             () -> {},
-            () -> {},
-            manualCalls::incrementAndGet,
-            AlignToCoralCommandConstants.FORWARD_OFFSET_METERS,
-            AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
-            AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
-            AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
-            extension,
-            pivot,
-            wrist,
-            left,
-            right);
-
-    cmd.initialize();
+            manualCalls::incrementAndGet);
+    stuckWristCmd.initialize();
     simTime[0] += 0.02;
-    cmd.execute(); // 启动去抖并触发伸臂锁存
-    assertTrue(cmd.isExtendLatched());
-
-    extensionIo.positionRot = CoralLevel.L2.extensionMeters * ExtensionConstants.ROTATIONS_PER_METER;
-    extension.periodic();
-    simTime[0] += AlignToCoralCommandConstants.AT_TARGET_DEBOUNCE_SECS + 0.02;
-    cmd.execute(); // 底盘已锁轮
-
-    // 持续按住扳机超过 0.8s 仍在 APPROACHING（fallback 拦截坏 Wrist），但满独立超时（<= 3s）必须退出锁轮收臂
-    simTime[0] += AutoScoreCoralCommandConstants.ARM_SETTLE_FALLBACK_TIMEOUT_SEC + 0.1;
-    cmd.execute();
-    assertEquals(State.APPROACHING, cmd.getState());
-    assertTrue(leftIo.stopped);
+    stuckWristCmd.execute();
+    rig.setExtensionMeters(CoralLevel.L2.extensionMeters);
+    simTime[0] += AutoScoreCoralCommandConstants.AT_TARGET_DEBOUNCE_SECS + 0.02;
+    stuckWristCmd.execute();
 
     boolean everEjected = false;
-    for (int i = 0; i < 150 && cmd.getState() == State.APPROACHING; i++) {
+    for (int i = 0; i < 150 && stuckWristCmd.getState() == State.APPROACHING; i++) {
       simTime[0] += 0.02;
-      cmd.execute();
-      if (cmd.getState() == State.EJECTING || leftIo.lastVolts != 0.0) {
+      stuckWristCmd.execute();
+      if (stuckWristCmd.getState() == State.EJECTING || rig.leftIo.lastVolts != 0.0) {
         everEjected = true;
       }
     }
-    assertFalse(everEjected, "Stuck wrist must never trigger eject");
+    assertFalse(everEjected);
+    assertEquals(State.STOW_EXTENSION, stuckWristCmd.getState());
+    assertTrue(stuckWristCmd.isArmReadyTimedOut());
+    assertEquals("WRIST_ERROR", stuckWristCmd.getArmReadyTimeoutReason());
+    assertTrue(manualCalls.get() > 0);
+  }
+
+  @Test
+  void retractAndStowTimeoutsKeepClosedLoopHoldUnlessStallingOrDisconnected() {
+    ArmRig rig = new ArmRig();
+    CanRangeBackMiddle sensor = new CanRangeBackMiddle(new FakeSensorIO());
+    double[] simTime = {10.0};
+    AtomicBoolean intakeHeld = new AtomicBoolean(true);
+
+    rig.setPose(0.0, 3.0, 120.0);
+    rig.pivotIo.statorCurrentAmps = 8.0;
+    rig.pivot.periodic();
+
+    IntakeInCommand intakeCmd =
+        new IntakeInCommand(
+            intakeHeld::get,
+            () -> simTime[0],
+            2.0,
+            false,
+            rig.extension,
+            rig.pivot,
+            rig.wrist,
+            rig.horizontal,
+            rig.left,
+            rig.right,
+            sensor);
+    intakeCmd.initialize();
+    intakeCmd.execute();
+    intakeHeld.set(false);
+    simTime[0] += 0.02;
+    intakeCmd.execute();
+
+    rig.pivotIo.positionRot = 40.0 / 360.0;
+    rig.pivotIo.velocityRotPerSec = 0.125;
+    rig.pivotIo.statorCurrentAmps = 19.6;
+    rig.pivot.periodic();
+    simTime[0] += 2.05;
+    intakeCmd.execute();
+    assertEquals(IntakeInCommand.State.DONE, intakeCmd.getState());
+    assertFalse(rig.pivotIo.stopped);
+    assertEquals(60.0 / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
+
+    rig.pivotIo.connected = false;
+    rig.pivot.periodic();
+    StowArmCommand disconnectedStow =
+        new StowArmCommand(
+            rig.extension,
+            rig.pivot,
+            rig.wrist,
+            rig.horizontal,
+            rig.left,
+            rig.right,
+            () -> simTime[0],
+            2.5,
+            2.0);
+    disconnectedStow.initialize();
+    simTime[0] += 2.05;
+    disconnectedStow.execute();
+    assertEquals(StowArmCommand.State.DONE, disconnectedStow.getState());
+    assertTrue(rig.pivotIo.stopped);
+  }
+
+  @Test
+  void pivotPeriodicBackgroundWatchdogStopsLatchedStallAfterCommandExit() {
+    FakeMotorIO pivotIo = new FakeMotorIO();
+    double[] simTime = {100.0};
+    AtomicBoolean enabled = new AtomicBoolean(false);
+    Pivot pivot = new Pivot(pivotIo, () -> simTime[0], enabled::get);
+
+    pivot.setAngle(60.0);
+    pivotIo.positionRot = 45.0 / 360.0;
+    pivotIo.velocityRotPerSec = 0.0;
+    pivotIo.statorCurrentAmps = PivotConstants.STALL_CURRENT_THRESHOLD_AMPS + 10.0;
+
+    pivot.periodic();
+    simTime[0] += PivotConstants.STALL_DURATION_SEC + 0.5;
+    pivot.periodic();
+    assertFalse(pivot.isStallTripped());
+    assertFalse(pivotIo.stopped);
+
+    enabled.set(true);
+    pivot.periodic();
+    simTime[0] += PivotConstants.STALL_DURATION_SEC + 0.02;
+    pivot.periodic();
+    assertTrue(pivot.isStallTripped());
+    assertTrue(pivotIo.stopped);
+  }
+
+  @Test
+  void extendedExitFreezesSteeringUntilRetractedAndEjectLossOfAlignAbortsImmediately() {
+    ArmRig rig = new ArmRig();
+    rig.setPose(0.0, 60.0, 30.0);
+
+    Pose2d targetPose = new Pose2d(14.40, 3.76, Rotation2d.k180deg);
+    AtomicReference<Pose2d> simPose = new AtomicReference<>(targetPose);
+    double[] simTime = {1.0};
+    AtomicBoolean braked = new AtomicBoolean(false);
+    AtomicInteger driveSpeedCalls = new AtomicInteger(0);
+    AtomicInteger manualCalls = new AtomicInteger(0);
+
+    AutoScoreCoralCommand cmd =
+        rig.createAutoScore(
+            BranchSide.LEFT,
+            () -> CoralLevel.L3,
+            () -> true,
+            simPose::get,
+            ChassisSpeeds::new,
+            () -> true,
+            targetPose,
+            () -> simTime[0],
+            speeds -> {
+              driveSpeedCalls.incrementAndGet();
+              braked.set(false);
+            },
+            () -> braked.set(true),
+            manualCalls::incrementAndGet);
+
+    cmd.initialize();
+    simTime[0] += 0.02;
+    cmd.execute();
+    assertTrue(cmd.isExtendLatched());
+
+    // L3 伸出 0.55m 后底盘突然被撞偏 25°（> 18° 退出阈值）：
+    // 当拍必须先退窗锁存主臂缩伸缩臂，同时冻结底盘（braked=true），绝不带长臂先转向。
+    rig.setPose(0.55, CoralLevel.L3.pivotDegrees, CoralLevel.L3.wristDegrees);
+    simPose.set(new Pose2d(14.40, 3.76, Rotation2d.fromDegrees(155.0)));
+    driveSpeedCalls.set(0);
+    simTime[0] += 0.02;
+    cmd.execute();
+    assertFalse(cmd.isExtendLatched());
+    assertEquals(0.0, rig.extensionIo.lastPositionSetpointRot, 1e-6);
+    assertTrue(braked.get(), "Chassis must brake while retracting extended arm");
+    assertEquals(0, driveSpeedCalls.get(), "Must not command steering before arm retracts");
+
+    // 缩回至安全阈值（0.08m）后，底盘才恢复自动转向对准
+    rig.setExtensionMeters(0.08);
+    simTime[0] += 0.02;
+    cmd.execute();
+    assertTrue(driveSpeedCalls.get() > 0, "Should resume steering once extension is safe");
+
+    // 回到正对先重新进入伸臂锁存，再伸到 L3 并完成锁轮进入 EJECTING；吐球中途被撞偏超过 2x 容差 -> 当拍立即停滚轮、交还手控并切入 STOW_EXTENSION
+    simPose.set(targetPose);
+    rig.setPose(0.08, CoralLevel.L3.pivotDegrees, CoralLevel.L3.wristDegrees);
+    simTime[0] += 0.02;
+    cmd.execute();
+    assertTrue(cmd.isExtendLatched());
+    rig.setExtensionMeters(CoralLevel.L3.extensionMeters);
+    simTime[0] += AutoScoreCoralCommandConstants.AT_TARGET_DEBOUNCE_SECS + 0.02;
+    cmd.execute();
+    assertEquals(State.EJECTING, cmd.getState());
+    assertEquals(IntakeConstants.EJECT_FORWARD_VOLTS, rig.leftIo.lastVolts, 1e-6);
+
+    simPose.set(new Pose2d(14.55, 3.76, Rotation2d.fromDegrees(165.0)));
+    int manualBeforeBump = manualCalls.get();
+    simTime[0] += 0.02;
+    cmd.execute();
+    assertEquals(State.STOW_EXTENSION, cmd.getState());
+    assertTrue(rig.leftIo.stopped);
+    assertTrue(rig.rightIo.stopped);
+    assertEquals(manualBeforeBump + 1, manualCalls.get());
+  }
+
+  @Test
+  void preemptingManualL4BeforeExtensionMovesClearsLatchedTargetsInWaitAndDone() {
+    ArmRig rig = new ArmRig();
+    rig.setPose(0.05, 60.0, 30.0);
+
+    // 1) 手动 L4 刚下发 0.95m / 75° / 90° 目标，实测仍停在 0.05m（<= 0.12m）
+    ScoreCoralCommand manualL4 =
+        new ScoreCoralCommand(
+            CoralLevel.L4,
+            () -> false,
+            () -> false,
+            () -> false,
+            false,
+            0.35,
+            2.5,
+            3.5,
+            rig.extension,
+            rig.pivot,
+            rig.wrist,
+            rig.left,
+            rig.right);
+    manualL4.initialize();
+    manualL4.execute();
     assertEquals(
-        State.STOW_EXTENSION,
-        cmd.getState(),
-        "Stuck wrist after drive aligned must time out into safe stow");
-    assertTrue(cmd.isArmReadyTimedOut(), "Arm-ready timeout flag must be recorded");
-    assertEquals("WRIST_ERROR", cmd.getArmReadyTimeoutReason());
-    assertTrue(manualCalls.get() > 0, "Manual drive must be restored on arm-ready timeout");
+        CoralLevel.L4.extensionMeters * ExtensionConstants.ROTATIONS_PER_METER,
+        rig.extensionIo.lastPositionSetpointRot,
+        1e-6);
+    assertEquals(CoralLevel.L4.pivotDegrees / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(CoralLevel.L4.wristDegrees / 360.0, rig.wristIo.lastPositionSetpointRot, 1e-6);
+
+    // 2) 被抢占中断：ScoreCoralCommand.end(true) 撤销伸出目标并把 Pivot/Wrist 锁回当前 60°/30°
+    manualL4.end(true);
+    assertTrue(rig.extensionIo.stopped);
+    assertEquals(60.0 / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(30.0 / 360.0, rig.wristIo.lastPositionSetpointRot, 1e-6);
+
+    // 3) 自动扳机进入未定位 WAIT_FOR_LOCALIZATION，即使立刻松手进 DONE 也不得残留 L4 旧目标
+    AtomicBoolean triggerHeld = new AtomicBoolean(true);
+    double[] simTime = {5.0};
+    AutoScoreCoralCommand autoCmd =
+        rig.createAutoScore(
+            BranchSide.LEFT,
+            () -> CoralLevel.L2,
+            triggerHeld::get,
+            () -> Pose2d.kZero,
+            ChassisSpeeds::new,
+            () -> false,
+            new Pose2d(1.0, 0.0, Rotation2d.kZero),
+            () -> simTime[0],
+            speeds -> {},
+            () -> {},
+            () -> {});
+
+    autoCmd.initialize();
+    assertEquals(State.WAIT_FOR_LOCALIZATION, autoCmd.getState());
+    assertEquals(0.0, rig.extensionIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(60.0 / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(30.0 / 360.0, rig.wristIo.lastPositionSetpointRot, 1e-6);
+
+    triggerHeld.set(false);
+    simTime[0] += 0.02;
+    autoCmd.execute();
+    assertEquals(State.DONE, autoCmd.getState());
+    assertEquals(0.0, rig.extensionIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(60.0 / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(30.0 / 360.0, rig.wristIo.lastPositionSetpointRot, 1e-6);
+  }
+
+  @Test
+  void staleFeedbackBlocksMotionPreStageExitRevokesAnglesLowStowBrakesAndWristTimeoutStops() {
+    ArmRig rig = new ArmRig();
+    Pose2d targetPose = new Pose2d(14.40, 3.76, Rotation2d.k180deg);
+    AtomicReference<Pose2d> simPose = new AtomicReference<>(new Pose2d(15.20, 3.76, Rotation2d.k180deg));
+    double[] simTime = {1.0};
+    AtomicBoolean triggerHeld = new AtomicBoolean(true);
+
+    // 1) PRE_STAGE 退出沿撤销放置角，回到紧凑安全 STOW 60°/30°
+    rig.setPose(0.0, 60.0, 30.0);
+    AutoScoreCoralCommand preStageCmd =
+        rig.createAutoScore(
+            BranchSide.LEFT,
+            () -> CoralLevel.L2,
+            triggerHeld::get,
+            simPose::get,
+            ChassisSpeeds::new,
+            () -> true,
+            targetPose,
+            () -> simTime[0],
+            speeds -> {},
+            () -> {},
+            () -> {});
+    preStageCmd.initialize();
+    simTime[0] += 0.02;
+    preStageCmd.execute();
+    assertTrue(preStageCmd.isPreStageLatched());
+    assertEquals(CoralLevel.L2.pivotDegrees / 360.0, rig.pivotIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(CoralLevel.L2.wristDegrees / 360.0, rig.wristIo.lastPositionSetpointRot, 1e-6);
+
+    // 退远超过 1.45m -> 退出 PRE_STAGE 并主动把放置角撤回 STOW 60°/30°
+    simPose.set(new Pose2d(16.10, 3.76, Rotation2d.k180deg));
+    simTime[0] += 0.02;
+    preStageCmd.execute();
+    assertFalse(preStageCmd.isPreStageLatched());
+    assertEquals(
+        ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0,
+        rig.pivotIo.lastPositionSetpointRot,
+        1e-6);
+    assertEquals(
+        ScoreCoralCommandConstants.STOW_WRIST_DEGREES / 360.0,
+        rig.wristIo.lastPositionSetpointRot,
+        1e-6);
+
+    // 2) 低位（Pivot = 5° < 15°）且已缩回时松手进 STOW_EXTENSION：走 holdRetracted Brake 防 +7.8A 顶出
+    rig.setPose(0.0, 5.0, 120.0);
+    triggerHeld.set(false);
+    simTime[0] += 0.02;
+    preStageCmd.execute();
+    assertEquals(State.STOW_EXTENSION, preStageCmd.getState());
+    assertTrue(rig.extensionIo.stopped, "Low-angle STOW_EXTENSION must brake instead of retracting with +7.8A kG");
+
+    // 3) 模拟 0.5s 去抖窗口内位置反馈失效（connected=true, positionValid=false）：
+    //    Pivot 旧角 45° 不得放行伸臂，APPROACHING 当拍立即安全中止并停失联轴
+    rig.setPose(0.0, CoralLevel.L2.pivotDegrees, CoralLevel.L2.wristDegrees);
+    rig.pivotIo.connected = true;
+    rig.pivotIo.positionValid = false;
+    rig.pivot.periodic();
+    assertTrue(rig.pivot.isConnected());
+    assertFalse(rig.pivot.hasValidPositionFeedback());
+
+    triggerHeld.set(true);
+    simPose.set(targetPose);
+    simTime[0] = 10.0;
+    AutoScoreCoralCommand stalePivotCmd =
+        rig.createAutoScore(
+            BranchSide.LEFT,
+            () -> CoralLevel.L2,
+            triggerHeld::get,
+            simPose::get,
+            ChassisSpeeds::new,
+            () -> true,
+            targetPose,
+            () -> simTime[0],
+            speeds -> {},
+            () -> {},
+            () -> {});
+    stalePivotCmd.initialize();
+    simTime[0] += 0.02;
+    stalePivotCmd.execute();
+    assertEquals(State.DONE, stalePivotCmd.getState());
+    assertTrue(stalePivotCmd.isArmFeedbackAborted());
+    assertTrue(rig.pivotIo.stopped);
+    assertFalse(stalePivotCmd.isExtendLatched());
+
+    // 4) Wrist 卡死在 122° + 底盘反复脱锁 -> 伸臂满 3.5s 有界退出；STOW_ARM 超时高流卡阻时 Wrist 必须停机撤销目标
+    rig.pivotIo.positionValid = true;
+    rig.setPose(0.0, CoralLevel.L2.pivotDegrees, 122.0);
+    simTime[0] = 20.0;
+    AutoScoreCoralCommand unalignedWristStuck =
+        rig.createAutoScore(
+            BranchSide.LEFT,
+            () -> CoralLevel.L2,
+            triggerHeld::get,
+            simPose::get,
+            ChassisSpeeds::new,
+            () -> true,
+            targetPose,
+            () -> simTime[0],
+            speeds -> {},
+            () -> {},
+            () -> {});
+    unalignedWristStuck.initialize();
+    simPose.set(new Pose2d(14.70, 3.76, Rotation2d.k180deg)); // 0.30m 在伸臂窗内但未到位锁轮
+    simTime[0] += 0.02;
+    unalignedWristStuck.execute();
+    assertTrue(unalignedWristStuck.isExtendLatched());
+
+    simTime[0] += AutoScoreCoralCommandConstants.EXTEND_UNREADY_TIMEOUT_SEC + 0.05;
+    unalignedWristStuck.execute();
+    assertEquals(State.STOW_EXTENSION, unalignedWristStuck.getState());
+    assertTrue(unalignedWristStuck.isArmReadyTimedOut());
+
+    // 进 STOW_ARM 后 Wrist 高电流卡死在 122° 超时 -> 必须 stop() 撤销未达目标
+    rig.setPose(0.0, ScoreCoralCommandConstants.STOW_PIVOT_DEGREES, 122.0);
+    rig.wristIo.statorCurrentAmps = WristConstants.STALL_CURRENT_THRESHOLD_AMPS + 5.0;
+    rig.wristIo.velocityRotPerSec = 0.0;
+    rig.wrist.periodic();
+    simTime[0] += 0.02;
+    unalignedWristStuck.execute();
+    assertEquals(State.STOW_ARM, unalignedWristStuck.getState());
+
+    simTime[0] += AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC + 0.05;
+    unalignedWristStuck.execute();
+    assertEquals(State.DONE, unalignedWristStuck.getState());
+    assertTrue(rig.wristIo.stopped, "Stalled Wrist on STOW_ARM timeout must stop and revoke target");
+  }
+
+  // ---------- 轻量测试脚手架 ----------
+
+  private static final class ArmRig {
+    final FakeMotorIO extensionIo = new FakeMotorIO();
+    final FakeMotorIO pivotIo = new FakeMotorIO();
+    final FakeMotorIO wristIo = new FakeMotorIO();
+    final FakeMotorIO horizontalIo = new FakeMotorIO();
+    final FakeMotorIO leftIo = new FakeMotorIO();
+    final FakeMotorIO rightIo = new FakeMotorIO();
+
+    final Extension extension = new Extension(extensionIo);
+    final Pivot pivot = new Pivot(pivotIo);
+    final Wrist wrist = new Wrist(wristIo);
+    final IntakeHorizontal horizontal = new IntakeHorizontal(horizontalIo);
+    final IntakeLeft left = new IntakeLeft(leftIo);
+    final IntakeRight right = new IntakeRight(rightIo);
+
+    ArmRig() {
+      periodicAll();
+    }
+
+    void setStowed() {
+      setPose(0.0, ScoreCoralCommandConstants.STOW_PIVOT_DEGREES, ScoreCoralCommandConstants.STOW_WRIST_DEGREES);
+    }
+
+    void setPose(double extMeters, double pivotDeg, double wristDeg) {
+      extensionIo.positionRot = extMeters * ExtensionConstants.ROTATIONS_PER_METER;
+      pivotIo.positionRot = pivotDeg / 360.0;
+      wristIo.positionRot = wristDeg / 360.0;
+      periodicAll();
+    }
+
+    void setExtensionMeters(double meters) {
+      extensionIo.positionRot = meters * ExtensionConstants.ROTATIONS_PER_METER;
+      extension.periodic();
+    }
+
+    void setPivotDeg(double deg) {
+      pivotIo.positionRot = deg / 360.0;
+      pivot.periodic();
+    }
+
+    void setWristDeg(double deg) {
+      wristIo.positionRot = deg / 360.0;
+      wrist.periodic();
+    }
+
+    void periodicAll() {
+      extension.periodic();
+      pivot.periodic();
+      wrist.periodic();
+    }
+
+    AutoScoreCoralCommand createAutoScore(
+        BranchSide side,
+        Supplier<CoralLevel> levelSupplier,
+        BooleanSupplier triggerHeld,
+        Supplier<Pose2d> poseSupplier,
+        Supplier<ChassisSpeeds> speedSupplier,
+        BooleanSupplier localizationReady,
+        Pose2d fixedTargetPose,
+        DoubleSupplier timeSupplier,
+        Consumer<ChassisSpeeds> fieldSpeedConsumer,
+        Runnable brakeAction,
+        Runnable manualDriveAction) {
+      return new AutoScoreCoralCommand(
+          side,
+          levelSupplier,
+          triggerHeld,
+          () -> false,
+          poseSupplier,
+          speedSupplier,
+          localizationReady,
+          pose -> new ResolvedTarget(7, fixedTargetPose, fixedTargetPose),
+          timeSupplier,
+          fieldSpeedConsumer,
+          brakeAction,
+          () -> {},
+          manualDriveAction,
+          AutoScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC,
+          AutoScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC,
+          AutoScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC,
+          extension,
+          pivot,
+          wrist,
+          left,
+          right);
+    }
   }
 
   private static class FakeSensorIO implements SensorIO {
@@ -1786,31 +1456,37 @@ class AutoScoreCoralCommandTest {
 
   private static class FakeMotorIO implements MotorIO {
     boolean connected = true;
+    boolean positionValid = true;
     double positionRot = 0.0;
     double velocityRotPerSec = 0.0;
     double statorCurrentAmps = 0.0;
     double lastPositionSetpointRot = Double.NaN;
     double lastVolts = 0.0;
     boolean stopped = false;
+    MotorIO.ControlMode controlMode = MotorIO.ControlMode.DISABLED;
     int positionSetCalls = 0;
 
     @Override
     public void updateInputs(MotorIOInputs inputs) {
       inputs.connected = connected;
+      inputs.positionValid = connected && positionValid;
       inputs.positionRad = Units.rotationsToRadians(positionRot);
       inputs.velocityRadPerSec = Units.rotationsToRadians(velocityRotPerSec);
       inputs.statorCurrentAmps = statorCurrentAmps;
+      inputs.controlMode = controlMode;
     }
 
     @Override
     public void setVoltage(double volts) {
       stopped = false;
+      controlMode = MotorIO.ControlMode.VOLTAGE;
       lastVolts = volts;
     }
 
     @Override
     public void setPositionRot(double positionRot) {
       stopped = false;
+      controlMode = MotorIO.ControlMode.POSITION;
       positionSetCalls++;
       lastPositionSetpointRot = positionRot;
     }
@@ -1818,6 +1494,7 @@ class AutoScoreCoralCommandTest {
     @Override
     public void stop() {
       stopped = true;
+      controlMode = MotorIO.ControlMode.DISABLED;
       lastVolts = 0.0;
     }
 

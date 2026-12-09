@@ -1,88 +1,59 @@
 package frc.robot.subsystems.vision;
 
+import static edu.wpi.first.units.Units.RadiansPerSecond;
+
 import com.ctre.phoenix6.Utils;
 import edu.wpi.first.math.VecBuilder;
 import edu.wpi.first.math.geometry.Pose2d;
-import edu.wpi.first.math.geometry.Rotation2d;
-import edu.wpi.first.math.geometry.Transform2d;
-import edu.wpi.first.math.geometry.Translation2d;
 import edu.wpi.first.math.kinematics.ChassisSpeeds;
-import edu.wpi.first.networktables.DoubleArrayEntry;
-import edu.wpi.first.networktables.TimestampedDoubleArray;
 import edu.wpi.first.wpilibj.Alert;
 import edu.wpi.first.wpilibj.Alert.AlertType;
+import edu.wpi.first.wpilibj.DriverStation;
 import edu.wpi.first.wpilibj.RobotController;
+import edu.wpi.first.wpilibj.Timer;
 import edu.wpi.first.wpilibj2.command.SubsystemBase;
 import frc.robot.Constants;
 import frc.robot.lib.LimelightHelpers;
 import frc.robot.lib.LimelightHelpers.PoseEstimate;
-import frc.robot.lib.LimelightHelpers.RawFiducial;
 import frc.robot.subsystems.CommandSwerveDrivetrain;
-import frc.robot.subsystems.vision.VisionConstants.TargetPoseAxisConvention;
-import java.util.Arrays;
+import java.util.Optional;
 import org.littletonrobotics.junction.Logger;
 
 /**
- * Limelight MegaTag1 视觉定位子系统。
+ * Limelight MegaTag2 全场视觉定位子系统。
  *
  * 在 Robot.robotPeriodic（CommandScheduler.run 之前）调用 update(CommandSwerveDrivetrain)：
- * - 通过 Limelight 心跳（hb）判定断连，断连时清空旧观测并拦截融合与目标更新；
- * - 对 MegaTag1 位姿按 NT 原子时间戳去重，按距离置信度数组融合进底盘里程计（航向锁给陀螺仪）；
- * - 对 targetpose_robotspace 使用 NT 原子时间戳扣除管线延迟，结合不依赖 .fmap 的 rawfiducials
- *   执行单 Tag 模糊度门控，并解析为前向/左向/朝向供对准与全自动放球命令消费。
+ * - 仅在 Disabled 静止状态（同时校验轮速与 Pigeon2 世界 Z 角速度）下，用同一连续窗口内 3 帧自洽的低模糊度
+ *   MegaTag1 自动调用 drivetrain.resetPose(...) 将底盘坐标系与 2025 AndyMark .fmap 对齐；
+ * - 若 Disabled 检测到搬架/抱车大偏差但未攒满 3 帧即 Enabled，则保持 reseedPending 阻止旧位姿自动锁定；
+ * - 对齐完成后，每周期写入 Pigeon2 全局航向（NoFlush + 单次 Flush），对每帧 MegaTag2 只处理一次，
+ *   按曝光年龄、运动速度、重锚缓冲及 samplePoseAt 历史航向/XY 一致性过滤后再融合进底盘里程计。
  */
 public class Vision extends SubsystemBase {
-  /** 最近一次有效的单帧主目标观测快照（含原始 6 维数组、解析后的机器人坐标系相对位姿及帧曝光时间戳）。 */
-  public record TargetObservation(
-      boolean valid,
-      int tagId,
-      double timestampSeconds,
-      double distanceMeters,
-      double[] targetPoseRobotSpace,
-      double tagForwardMeters,
-      double tagLeftMeters,
-      double tagFacingYawDeg) {
-    public static final TargetObservation EMPTY =
-        new TargetObservation(false, -1, 0.0, Double.POSITIVE_INFINITY, new double[6], 0.0, 0.0, 0.0);
-
-    /** 使用默认轴向约定从原始 6 维数组构造观测快照（便于单元测试）。 */
-    public TargetObservation(
-        boolean valid,
-        int tagId,
-        double timestampSeconds,
-        double distanceMeters,
-        double[] targetPoseRobotSpace) {
-      this(
-          valid,
-          tagId,
-          timestampSeconds,
-          distanceMeters,
-          targetPoseRobotSpace,
-          targetPoseRobotSpace != null && targetPoseRobotSpace.length >= 6
-              ? extractTagForwardMeters(targetPoseRobotSpace, VisionConstants.TARGET_AXIS_CONVENTION)
-              : 0.0,
-          targetPoseRobotSpace != null && targetPoseRobotSpace.length >= 6
-              ? extractTagLeftMeters(targetPoseRobotSpace, VisionConstants.TARGET_AXIS_CONVENTION)
-              : 0.0,
-          targetPoseRobotSpace != null && targetPoseRobotSpace.length >= 6
-              ? extractTagFacingYawDegrees(
-                  targetPoseRobotSpace, VisionConstants.TARGET_AXIS_CONVENTION)
-              : 0.0);
-    }
-  }
-
   public static final Vision mInstance = new Vision(VisionConstants.LIMELIGHT_NAME);
+
+  private static final double MAX_FUTURE_TIMESTAMP_SLACK_SEC = 0.05;
 
   private final String name;
   private final Alert disconnectedAlert;
-  private final DoubleArrayEntry targetPoseRobotSpaceEntry;
 
-  private boolean enabled = true;
+  private boolean enabled;
+  private boolean wasConnected = false;
   private double lastHeartbeat = Double.NaN;
   private long lastHeartbeatChangeUs = 0L;
+
+  private boolean poseInitialized = false;
+  private boolean reseedPending = false;
+  private double poseInitializedAtFpgaSec = Double.NEGATIVE_INFINITY;
+  private double lastSeenSeedTimestampSec = -1.0;
+  private double lastAcceptedSeedTimestampSec = Double.NaN;
+  private Pose2d firstSeedCandidatePose = null;
+  private Pose2d lastSeedCandidatePose = null;
+  private int consistentSeedCount = 0;
+
+  private double lastSeenMt2TimestampSec = -1.0;
   private double lastFusedEstimateTimestampSec = -1.0;
-  private long lastTargetServerTimestampUs = 0L;
-  private TargetObservation latestObservation = TargetObservation.EMPTY;
+  private double lastVisionUpdateFpgaSec = Double.NaN;
 
   private Vision(String name) {
     this(name, Constants.currentMode == Constants.Mode.REAL);
@@ -95,129 +66,269 @@ public class Vision extends SubsystemBase {
     this.enabled = enabled;
     this.disconnectedAlert =
         new Alert("Disconnected vision camera \"" + name + "\".", AlertType.kWarning);
-    this.targetPoseRobotSpaceEntry =
-        LimelightHelpers.getLimelightDoubleArrayEntry(name, "targetpose_robotspace");
+    if (enabled) {
+      LimelightHelpers.SetIMUMode(name, VisionConstants.LIMELIGHT_IMU_MODE_EXTERNAL_AND_SEED);
+    }
   }
 
-  /** 每周期读取 Limelight MegaTag1 数据，去重过滤后按距离查表置信度融合进底盘里程计。 */
+  /** 每周期刷新连接状态、按需执行 Disabled 静止地图锚定、并融合 MegaTag2 全场位姿进底盘里程计。 */
   public void update(CommandSwerveDrivetrain drivetrain) {
     if (!enabled) {
       return;
     }
 
-    boolean connected =
-        updateHeartbeat(LimelightHelpers.getHeartbeat(name), RobotController.getFPGATime());
+    long nowUs = RobotController.getFPGATime();
+    double nowSec = Timer.getFPGATimestamp();
+    boolean connected = updateHeartbeat(LimelightHelpers.getHeartbeat(name), nowUs);
     disconnectedAlert.set(!connected);
     Logger.recordOutput("Vision/Connected", connected);
+    Logger.recordOutput("Vision/PoseInitialized", isPoseInitialized());
+    Logger.recordOutput("Vision/ReseedPending", reseedPending);
 
     if (!connected) {
-      latestObservation = TargetObservation.EMPTY;
-      Logger.recordOutput("Vision/FusionEnabled", VisionConstants.ENABLE_MEGATAG1_ODOMETRY_FUSION);
+      wasConnected = false;
+      resetSeedFilter();
       Logger.recordOutput("Vision/TV", false);
-      Logger.recordOutput("Vision/Ambiguity", 0.0);
       Logger.recordOutput("Vision/Accepted", false);
       return;
     }
 
-    ChassisSpeeds speeds = drivetrain.getState().Speeds;
-    PoseEstimate estimate = LimelightHelpers.getBotPoseEstimate_wpiBlue(name);
-    RawFiducial[] rawFiducials = LimelightHelpers.getRawFiducials(name);
-    int primaryTagId = (int) LimelightHelpers.getFiducialID(name);
-    double ambiguity =
-        (rawFiducials != null && rawFiducials.length > 0)
-            ? extractPrimaryTagAmbiguity(rawFiducials, primaryTagId)
-            : extractSingleTagAmbiguity(estimate);
+    // Limelight 若晚于 roboRIO 启动或网络闪断重连，补发一次 IMU 模式配置确保 MegaTag2 使用外部陀螺仪。
+    if (!wasConnected) {
+      LimelightHelpers.SetIMUMode(name, VisionConstants.LIMELIGHT_IMU_MODE_EXTERNAL_AND_SEED);
+      wasConnected = true;
+    }
 
-    boolean isNewEstimate =
-        estimate != null && estimate.timestampSeconds > lastFusedEstimateTimestampSec + 1e-6;
-    boolean fusionEnabled = VisionConstants.ENABLE_MEGATAG1_ODOMETRY_FUSION;
-    boolean accepted = fusionEnabled && isNewEstimate && shouldAcceptEstimate(estimate, speeds);
-    Logger.recordOutput("Vision/FusionEnabled", fusionEnabled);
-    Logger.recordOutput("Vision/TV", LimelightHelpers.getTV(name));
-    Logger.recordOutput("Vision/Ambiguity", ambiguity);
+    var driveState = drivetrain.getState();
+    Pose2d currentPose = driveState.Pose;
+    ChassisSpeeds speeds = driveState.Speeds;
+    double gyroYawRateRadPerSec =
+        drivetrain.getPigeon2().getAngularVelocityZWorld(false).getValue().in(RadiansPerSecond);
+    boolean disabled = DriverStation.isDisabled();
+    boolean tv = LimelightHelpers.getTV(name);
+    Logger.recordOutput("Vision/TV", tv);
+
+    // 1) 仅在 Disabled 静止时执行 MegaTag1 首次锚定或搬架重锚；Enabled 周期一律拒绝 MT1 硬重置并清空窗口。
+    if (disabled) {
+      PoseEstimate mt1 = LimelightHelpers.getBotPoseEstimate_wpiBlue(name);
+      if (processSeedEstimate(mt1, currentPose, speeds, gyroYawRateRadPerSec, true, nowSec)) {
+        drivetrain.resetPose(mt1.pose);
+        drivetrain.clearCustomOperatorPerspective();
+        currentPose = mt1.pose;
+        LimelightHelpers.SetRobotOrientation_NoFlush(
+            name, currentPose.getRotation().getDegrees(), 0.0, 0.0, 0.0, 0.0, 0.0);
+        LimelightHelpers.Flush();
+        Logger.recordOutput("Vision/SeedPose", mt1.pose);
+        Logger.recordOutput("Vision/PoseInitialized", isPoseInitialized());
+        Logger.recordOutput("Vision/ReseedPending", reseedPending);
+        Logger.recordOutput("Vision/Accepted", false);
+        return;
+      }
+      Logger.recordOutput("Vision/PoseInitialized", isPoseInitialized());
+      Logger.recordOutput("Vision/ReseedPending", reseedPending);
+    } else {
+      resetSeedFilter();
+    }
+
+    if (!isPoseInitialized()) {
+      Logger.recordOutput("Vision/Accepted", false);
+      return;
+    }
+
+    // 2) 每周期先把底盘 Pigeon2 地图航向写入 Limelight（NoFlush + 单次 Flush），再读取 MegaTag2 解算结果。
+    double yawDeg = currentPose.getRotation().getDegrees();
+    double yawRateDegPerSec = Math.toDegrees(gyroYawRateRadPerSec);
+    LimelightHelpers.SetRobotOrientation_NoFlush(name, yawDeg, yawRateDegPerSec, 0.0, 0.0, 0.0, 0.0);
+    LimelightHelpers.Flush();
+
+    PoseEstimate mt2 = LimelightHelpers.getBotPoseEstimate_wpiBlue_MegaTag2(name);
+    Optional<Pose2d> historicalPoseAtExposure =
+        mt2 != null
+            ? drivetrain.samplePoseAt(Utils.fpgaToCurrentTime(mt2.timestampSeconds))
+            : Optional.empty();
+    boolean accepted =
+        processMegaTag2Estimate(mt2, speeds, gyroYawRateRadPerSec, historicalPoseAtExposure, nowSec);
     Logger.recordOutput("Vision/Accepted", accepted);
 
     if (accepted) {
-      lastFusedEstimateTimestampSec = estimate.timestampSeconds;
-      double xyStdDev = VisionConstants.interpolateXYStdDev(estimate.avgTagDist);
+      double xyStdDev = VisionConstants.computeXYStdDev(mt2.avgTagDist, mt2.tagCount);
       drivetrain.addVisionMeasurement(
-          estimate.pose,
-          Utils.fpgaToCurrentTime(estimate.timestampSeconds),
+          mt2.pose,
+          Utils.fpgaToCurrentTime(mt2.timestampSeconds),
           VecBuilder.fill(xyStdDev, xyStdDev, VisionConstants.THETA_STD_DEV_RAD));
 
-      Logger.recordOutput("Vision/MegaTag1Pose", estimate.pose);
-      Logger.recordOutput("Vision/TagCount", estimate.tagCount);
-      Logger.recordOutput("Vision/AvgTagDistMeters", estimate.avgTagDist);
+      Logger.recordOutput("Vision/MegaTag2Pose", mt2.pose);
+      Logger.recordOutput("Vision/TagCount", mt2.tagCount);
+      Logger.recordOutput("Vision/AvgTagDistMeters", mt2.avgTagDist);
       Logger.recordOutput("Vision/XYStdDevMeters", xyStdDev);
-      Logger.recordOutput("Vision/ThetaStdDevRad", VisionConstants.THETA_STD_DEV_RAD);
     }
-
-    updateTargetObservation(rawFiducials, estimate);
   }
 
   /**
-   * 更新最新一帧机器人坐标系下的主目标观测（targetpose_robotspace），供对准命令消费。
-   *
-   * 通过 NT 原子时间戳去重（被拒帧同样推进去重进度避免重复刷日志），记录原始数组与解析后的前向/左向/朝向，
-   * 再经过主 Tag ID、基于 rawfiducials（不依赖 .fmap）的模糊度门控与 3D 距离门控，并扣除 tl + cl 延迟。
+   * 处理 Disabled 静止地图锚定滤波器（轮速单参便捷重载，用于测试未注入独立陀螺仪角速度时）。
    */
-  private void updateTargetObservation(RawFiducial[] rawFiducials, PoseEstimate estimate) {
-    TimestampedDoubleArray atomicTarget = targetPoseRobotSpaceEntry.getAtomic();
-    double[] raw = atomicTarget.value;
-    long serverTimestampUs = atomicTarget.timestamp;
+  public boolean processSeedEstimate(
+      PoseEstimate mt1,
+      Pose2d currentPose,
+      ChassisSpeeds speeds,
+      boolean isDisabled,
+      double nowFpgaSec) {
+    return processSeedEstimate(
+        mt1,
+        currentPose,
+        speeds,
+        speeds != null ? speeds.omegaRadiansPerSecond : 0.0,
+        isDisabled,
+        nowFpgaSec);
+  }
 
-    if (serverTimestampUs <= lastTargetServerTimestampUs) {
-      return;
+  /**
+   * 处理 Disabled 静止地图锚定滤波器：
+   * - 任何 Enabled 周期一律拒绝 MT1 硬重置并清空累计窗口；
+   * - 同时校验轮速与 Pigeon2 角速度静止，拦截抱车换向；
+   * - 要求同一连续窗口内满足帧龄、帧间隔、单 Tag 显式低模糊度、以及相邻帧与窗口首帧双向自洽；
+   * - 若已初始化的地图在 Disabled 下检测到搬架大偏差，立即置位 reseedPending，攒满 3 帧完成重锚前阻止旧位姿自动锁定。
+   */
+  public boolean processSeedEstimate(
+      PoseEstimate mt1,
+      Pose2d currentPose,
+      ChassisSpeeds speeds,
+      double gyroYawRateRadPerSec,
+      boolean isDisabled,
+      double nowFpgaSec) {
+    if (!isDisabled) {
+      resetSeedFilter();
+      return false;
     }
-    // 一旦收到新时间戳即推进去重进度，防止被门控拒绝的旧帧在每个 20ms 周期重复解析刷日志。
-    lastTargetServerTimestampUs = serverTimestampUs;
-
-    if (!LimelightHelpers.getTV(name) || raw == null || raw.length < 6) {
-      return;
+    if (!isStationaryForSeed(speeds, gyroYawRateRadPerSec)) {
+      resetSeedFilter();
+      return false;
     }
-    double[] copy = Arrays.copyOf(raw, 6);
-    double parsedForward = extractTagForwardMeters(copy, VisionConstants.TARGET_AXIS_CONVENTION);
-    double parsedLeft = extractTagLeftMeters(copy, VisionConstants.TARGET_AXIS_CONVENTION);
-    double parsedFacingYaw =
-        extractTagFacingYawDegrees(copy, VisionConstants.TARGET_AXIS_CONVENTION);
+    if (mt1 == null || mt1.timestampSeconds <= lastSeenSeedTimestampSec + 1e-6) {
+      return false;
+    }
+    lastSeenSeedTimestampSec = mt1.timestampSeconds;
 
-    Logger.recordOutput("Vision/TargetRobotSpace", copy);
-    Logger.recordOutput("Vision/ParsedTagForwardMeters", parsedForward);
-    Logger.recordOutput("Vision/ParsedTagLeftMeters", parsedLeft);
-    Logger.recordOutput("Vision/ParsedTagFacingYawDeg", parsedFacingYaw);
-
-    int primaryTagId = (int) LimelightHelpers.getFiducialID(name);
-    boolean ambiguityOk =
-        (rawFiducials != null && rawFiducials.length > 0)
-            ? isPrimaryTagAmbiguityAcceptable(rawFiducials, primaryTagId)
-            : isSingleTagAmbiguityAcceptable(estimate);
-    if (primaryTagId <= 0 || !ambiguityOk) {
-      return;
+    if (!isValidFrameAge(mt1.timestampSeconds, nowFpgaSec, VisionConstants.SEED_MAX_FRAME_AGE_SEC)
+        || !shouldAcceptSeedEstimate(mt1, speeds, gyroYawRateRadPerSec)) {
+      resetSeedFilter();
+      return false;
     }
 
-    // 过滤 0 向量异常帧（<= 5cm）和超距噪声帧
-    double dist3d = Math.sqrt(copy[0] * copy[0] + copy[1] * copy[1] + copy[2] * copy[2]);
-    if (dist3d <= 0.05 || dist3d > VisionConstants.MAX_VALID_DISTANCE_METERS) {
-      return;
+    if (poseInitialized) {
+      if (!needsDisabledReseed(currentPose, mt1.pose)) {
+        reseedPending = false;
+        resetSeedFilter();
+        return false;
+      }
+      // 已发现搬架/抱车大偏差：在 3 帧自洽完成重锚前禁止使用旧位姿自动锁定目标。
+      reseedPending = true;
     }
 
-    double totalLatencyMs =
-        LimelightHelpers.getLatency_Pipeline(name) + LimelightHelpers.getLatency_Capture(name);
-    double captureTimestampSec = (serverTimestampUs / 1_000_000.0) - (totalLatencyMs / 1000.0);
+    boolean withinGap =
+        !Double.isNaN(lastAcceptedSeedTimestampSec)
+            && (mt1.timestampSeconds - lastAcceptedSeedTimestampSec)
+                <= VisionConstants.SEED_MAX_FRAME_GAP_SEC;
+    boolean consistentWithWindow =
+        withinGap
+            && firstSeedCandidatePose != null
+            && lastSeedCandidatePose != null
+            && isSeedFrameConsistent(lastSeedCandidatePose, mt1.pose)
+            && isSeedFrameConsistent(firstSeedCandidatePose, mt1.pose);
 
-    latestObservation =
-        new TargetObservation(
-            true,
-            primaryTagId,
-            captureTimestampSec,
-            dist3d,
-            copy,
-            parsedForward,
-            parsedLeft,
-            parsedFacingYaw);
+    if (consistentWithWindow) {
+      consistentSeedCount++;
+    } else {
+      firstSeedCandidatePose = mt1.pose;
+      consistentSeedCount = 1;
+    }
+    lastSeedCandidatePose = mt1.pose;
+    lastAcceptedSeedTimestampSec = mt1.timestampSeconds;
 
-    Logger.recordOutput("Vision/PrimaryTagId", primaryTagId);
-    Logger.recordOutput("Vision/ObservationTimestampSec", captureTimestampSec);
+    if (consistentSeedCount >= VisionConstants.SEED_REQUIRED_CONSISTENT_FRAMES) {
+      poseInitialized = true;
+      reseedPending = false;
+      poseInitializedAtFpgaSec = nowFpgaSec;
+      lastVisionUpdateFpgaSec = nowFpgaSec;
+      resetSeedFilter();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 评估并消费单帧 MegaTag2 观测：
+   * - 分开已见与已融合时间戳，每帧只处理一次（高速模糊被拒帧不会在停车后重复重试）；
+   * - 校验重锚缓冲时长、曝光帧龄、运动速度与陀螺仪角速度；
+   * - 若历史位姿采样可用，校验曝光时刻航向差（拦截重锚后仍用旧 yaw 解算的首帧）与合理 XY 跳变上限。
+   */
+  public boolean processMegaTag2Estimate(
+      PoseEstimate mt2,
+      ChassisSpeeds speeds,
+      double gyroYawRateRadPerSec,
+      Optional<Pose2d> historicalPoseAtExposure,
+      double nowFpgaSec) {
+    if (!isPoseInitialized() || mt2 == null) {
+      return false;
+    }
+    if (mt2.timestampSeconds <= lastSeenMt2TimestampSec + 1e-6) {
+      return false;
+    }
+    lastSeenMt2TimestampSec = mt2.timestampSeconds;
+
+    if (mt2.timestampSeconds <= poseInitializedAtFpgaSec + VisionConstants.MT2_POST_SEED_SETTLE_SEC) {
+      return false;
+    }
+    if (!isValidFrameAge(mt2.timestampSeconds, nowFpgaSec, VisionConstants.MT2_MAX_FRAME_AGE_SEC)) {
+      return false;
+    }
+    if (!shouldAcceptMegaTag2Estimate(mt2, speeds)
+        || Math.abs(gyroYawRateRadPerSec) > VisionConstants.MAX_ANGULAR_SPEED_RAD_PER_SEC) {
+      return false;
+    }
+
+    if (historicalPoseAtExposure != null && historicalPoseAtExposure.isPresent()) {
+      Pose2d historicalPose = historicalPoseAtExposure.get();
+      double yawDiffDeg =
+          Math.abs(mt2.pose.getRotation().minus(historicalPose.getRotation()).getDegrees());
+      if (yawDiffDeg > VisionConstants.MT2_MAX_YAW_MISMATCH_DEG) {
+        return false;
+      }
+      double xyJumpMeters = mt2.pose.getTranslation().getDistance(historicalPose.getTranslation());
+      if (xyJumpMeters > VisionConstants.MT2_MAX_ODOMETRY_JUMP_METERS) {
+        return false;
+      }
+    }
+
+    lastFusedEstimateTimestampSec = mt2.timestampSeconds;
+    lastVisionUpdateFpgaSec = nowFpgaSec;
+    return true;
+  }
+
+  /** 判断当前 MegaTag1 帧是否可用于静止地图初始化（严格过滤模糊度、超距、飞点与运动）。 */
+  public static boolean shouldAcceptSeedEstimate(PoseEstimate estimate, ChassisSpeeds speeds) {
+    return shouldAcceptSeedEstimate(
+        estimate, speeds, speeds != null ? speeds.omegaRadiansPerSecond : 0.0);
+  }
+
+  public static boolean shouldAcceptSeedEstimate(
+      PoseEstimate estimate, ChassisSpeeds speeds, double gyroYawRateRadPerSec) {
+    if (!isStationaryForSeed(speeds, gyroYawRateRadPerSec) || !hasValidGeometry(estimate)) {
+      return false;
+    }
+    double ambiguity = extractSingleTagAmbiguity(estimate);
+    return Double.isFinite(ambiguity)
+        && ambiguity <= VisionConstants.MAX_SEED_SINGLE_TAG_AMBIGUITY;
+  }
+
+  /** 判断当前 MegaTag2 帧是否满足速度、距离与场地范围门控（MegaTag2 已结合外部陀螺仪消除单 Tag 翻转）。 */
+  public static boolean shouldAcceptMegaTag2Estimate(PoseEstimate estimate, ChassisSpeeds speeds) {
+    if (!hasValidGeometry(estimate) || speeds == null) {
+      return false;
+    }
+    double linearSpeed = Math.hypot(speeds.vxMetersPerSecond, speeds.vyMetersPerSecond);
+    return linearSpeed <= VisionConstants.MAX_LINEAR_SPEED_MPS
+        && Math.abs(speeds.omegaRadiansPerSecond) <= VisionConstants.MAX_ANGULAR_SPEED_RAD_PER_SEC;
   }
 
   /** 基于 Limelight 心跳（hb）自增检测相机在线状态，避免 NT 静态 tv 值导致断连误判。 */
@@ -233,145 +344,124 @@ public class Vision extends SubsystemBase {
     return (nowUs - lastHeartbeatChangeUs) < VisionConstants.CONNECTED_TIMEOUT_US;
   }
 
-  /** 判断当前 MegaTag1 观测是否满足速度、距离与模糊度门控条件。 */
-  public static boolean shouldAcceptEstimate(PoseEstimate estimate, ChassisSpeeds speeds) {
-    if (estimate == null || estimate.pose == null || estimate.tagCount < 1) {
+  /** 当前全局位姿是否可信可用：需已完成锚定且不处于待重锚偏差态。 */
+  public boolean isPoseInitialized() {
+    return poseInitialized && !reseedPending;
+  }
+
+  public boolean isReseedPending() {
+    return reseedPending;
+  }
+
+  public double getPoseInitializedAtFpgaSec() {
+    return poseInitializedAtFpgaSec;
+  }
+
+  public double getLastFusedEstimateTimestampSec() {
+    return lastFusedEstimateTimestampSec;
+  }
+
+  public double getLastVisionUpdateFpgaSec() {
+    return lastVisionUpdateFpgaSec;
+  }
+
+  /** 由自动阶段 PathPlanner/Choreo 已设置好初始场位姿时可直接标记已初始化。 */
+  public void markPoseInitialized(double nowFpgaSec) {
+    poseInitialized = true;
+    reseedPending = false;
+    poseInitializedAtFpgaSec = nowFpgaSec;
+    resetSeedFilter();
+  }
+
+  /** 清除地图初始化标志，下次 Disabled 静止看到 Tag 时重新用 MegaTag1 对齐底盘坐标系。 */
+  public void resetPoseInitialization() {
+    poseInitialized = false;
+    reseedPending = false;
+    poseInitializedAtFpgaSec = Double.NEGATIVE_INFINITY;
+    resetSeedFilter();
+  }
+
+  private void resetSeedFilter() {
+    firstSeedCandidatePose = null;
+    lastSeedCandidatePose = null;
+    lastAcceptedSeedTimestampSec = Double.NaN;
+    consistentSeedCount = 0;
+  }
+
+  private static boolean isValidFrameAge(
+      double estimateTimestampSec, double nowFpgaSec, double maxAgeSec) {
+    if (!Double.isFinite(estimateTimestampSec) || !Double.isFinite(nowFpgaSec)) {
       return false;
     }
-    if (estimate.pose.getX() == 0.0 && estimate.pose.getY() == 0.0) {
-      return false;
-    }
-    if (estimate.avgTagDist <= 0.0
-        || estimate.avgTagDist > VisionConstants.MAX_VALID_DISTANCE_METERS) {
+    double ageSec = nowFpgaSec - estimateTimestampSec;
+    return ageSec >= -MAX_FUTURE_TIMESTAMP_SLACK_SEC && ageSec <= maxAgeSec;
+  }
+
+  private static boolean isStationaryForSeed(ChassisSpeeds speeds, double gyroYawRateRadPerSec) {
+    if (speeds == null || !Double.isFinite(gyroYawRateRadPerSec)) {
       return false;
     }
     double linearSpeed = Math.hypot(speeds.vxMetersPerSecond, speeds.vyMetersPerSecond);
-    if (linearSpeed > VisionConstants.MAX_LINEAR_SPEED_MPS
-        || Math.abs(speeds.omegaRadiansPerSecond) > VisionConstants.MAX_ANGULAR_SPEED_RAD_PER_SEC) {
+    return linearSpeed <= VisionConstants.SEED_MAX_LINEAR_SPEED_MPS
+        && Math.abs(speeds.omegaRadiansPerSecond)
+            <= VisionConstants.SEED_MAX_ANGULAR_SPEED_RAD_PER_SEC
+        && Math.abs(gyroYawRateRadPerSec) <= VisionConstants.SEED_MAX_ANGULAR_SPEED_RAD_PER_SEC;
+  }
+
+  private static boolean hasValidGeometry(PoseEstimate estimate) {
+    if (estimate == null || estimate.pose == null || estimate.tagCount < 1) {
       return false;
     }
-    return isSingleTagAmbiguityAcceptable(estimate);
+    double x = estimate.pose.getX();
+    double y = estimate.pose.getY();
+    if (!Double.isFinite(x) || !Double.isFinite(y) || (x == 0.0 && y == 0.0)) {
+      return false;
+    }
+    if (!VisionConstants.isWithinFieldBounds(x, y)) {
+      return false;
+    }
+    return Double.isFinite(estimate.avgTagDist)
+        && estimate.avgTagDist > 0.0
+        && estimate.avgTagDist <= VisionConstants.MAX_VALID_DISTANCE_METERS;
   }
 
-  // ---------- targetpose_robotspace 解析与场坐标投影（静态纯函数） ----------
-
-  public static double extractTagForwardMeters(double[] raw, TargetPoseAxisConvention convention) {
-    return raw[convention.forwardIndex];
+  private static boolean needsDisabledReseed(Pose2d currentPose, Pose2d measuredPose) {
+    if (currentPose == null) {
+      return true;
+    }
+    double dist = currentPose.getTranslation().getDistance(measuredPose.getTranslation());
+    double angleDiffDeg =
+        Math.abs(measuredPose.getRotation().minus(currentPose.getRotation()).getDegrees());
+    return dist > VisionConstants.DISABLED_RESEED_DISTANCE_METERS
+        || angleDiffDeg > VisionConstants.DISABLED_RESEED_ANGLE_DEG;
   }
 
-  public static double extractTagLeftMeters(double[] raw, TargetPoseAxisConvention convention) {
-    return convention.leftSign * raw[convention.lateralIndex];
-  }
-
-  public static double extractTagFacingYawDegrees(
-      double[] raw, TargetPoseAxisConvention convention) {
-    return convention.yawSign * raw[convention.yawIndex];
+  private static boolean isSeedFrameConsistent(Pose2d previous, Pose2d current) {
+    double dist = previous.getTranslation().getDistance(current.getTranslation());
+    double angleDiffDeg =
+        Math.abs(current.getRotation().minus(previous.getRotation()).getDegrees());
+    return dist <= VisionConstants.SEED_MAX_FRAME_JUMP_METERS
+        && angleDiffDeg <= VisionConstants.SEED_MAX_FRAME_JUMP_DEG;
   }
 
   /**
-   * 由观测曝光时刻的机器人场坐标与 targetpose_robotspace 计算停靠目标场坐标。
-   * 调用方应优先传入通过 samplePoseAt 采样出的历史位姿，避免高速运动时把目标点往前拖偏。
+   * 提取单 Tag PnP 模糊度：
+   * - 多 Tag（tagCount >= 2）天然无二义性，返回 0.0；
+   * - 单 Tag 必须包含有效的 rawFiducials[0].ambiguity，缺失时返回正无穷拒绝放行。
    */
-  public static Pose2d computeTargetPoseFromObservation(
-      Pose2d robotPoseAtObservation,
-      double[] targetPoseRobotSpace,
-      double forwardOffsetMeters,
-      double lateralOffsetMeters) {
-    return computeTargetPoseFromObservation(
-        robotPoseAtObservation,
-        targetPoseRobotSpace,
-        forwardOffsetMeters,
-        lateralOffsetMeters,
-        VisionConstants.TARGET_AXIS_CONVENTION);
-  }
-
-  public static Pose2d computeTargetPoseFromObservation(
-      Pose2d robotPoseAtObservation,
-      double[] targetPoseRobotSpace,
-      double forwardOffsetMeters,
-      double lateralOffsetMeters,
-      TargetPoseAxisConvention convention) {
-    return computeTargetPoseFromRelativeTag(
-        robotPoseAtObservation,
-        extractTagForwardMeters(targetPoseRobotSpace, convention),
-        extractTagLeftMeters(targetPoseRobotSpace, convention),
-        extractTagFacingYawDegrees(targetPoseRobotSpace, convention),
-        forwardOffsetMeters,
-        lateralOffsetMeters);
-  }
-
-  public static Pose2d computeTargetPoseFromObservation(
-      Pose2d robotPoseAtObservation,
-      TargetObservation obs,
-      double forwardOffsetMeters,
-      double lateralOffsetMeters) {
-    return computeTargetPoseFromRelativeTag(
-        robotPoseAtObservation,
-        obs.tagForwardMeters(),
-        obs.tagLeftMeters(),
-        obs.tagFacingYawDeg(),
-        forwardOffsetMeters,
-        lateralOffsetMeters);
-  }
-
-  private static Pose2d computeTargetPoseFromRelativeTag(
-      Pose2d robotPoseAtObservation,
-      double tagForwardRobot,
-      double tagLeftRobot,
-      double facingYawDegRobot,
-      double forwardOffsetMeters,
-      double lateralOffsetMeters) {
-    Rotation2d facingYawRobot = Rotation2d.fromDegrees(facingYawDegRobot);
-    // 从 Tag 沿期望车头朝向反方向退 forwardOffsetMeters，并沿切线方向平移 lateralOffsetMeters。
-    Translation2d offsetFromTagInRobot =
-        new Translation2d(-forwardOffsetMeters, lateralOffsetMeters).rotateBy(facingYawRobot);
-    Translation2d targetInRobot =
-        new Translation2d(tagForwardRobot, tagLeftRobot).plus(offsetFromTagInRobot);
-
-    return robotPoseAtObservation.plus(new Transform2d(targetInRobot, facingYawRobot));
-  }
-
-  /**
-   * 从不依赖 .fmap 的 rawfiducials 数组中提取主 Tag 的单 Tag PnP 模糊度；
-   * 优先匹配 primaryTagId，若数组仅含单个 Tag 则直接取其模糊度，无数据时返回 0.0。
-   */
-  public static double extractPrimaryTagAmbiguity(RawFiducial[] rawFiducials, int primaryTagId) {
-    if (rawFiducials == null || rawFiducials.length == 0) {
+  public static double extractSingleTagAmbiguity(PoseEstimate estimate) {
+    if (estimate == null || estimate.tagCount < 1) {
+      return Double.POSITIVE_INFINITY;
+    }
+    if (estimate.tagCount >= 2) {
       return 0.0;
     }
-    for (RawFiducial fiducial : rawFiducials) {
-      if (fiducial != null && fiducial.id == primaryTagId) {
-        return fiducial.ambiguity;
-      }
-    }
-    if (rawFiducials.length == 1 && rawFiducials[0] != null) {
-      return rawFiducials[0].ambiguity;
-    }
-    return 0.0;
-  }
-
-  public static boolean isPrimaryTagAmbiguityAcceptable(
-      RawFiducial[] rawFiducials, int primaryTagId) {
-    return extractPrimaryTagAmbiguity(rawFiducials, primaryTagId)
-        <= VisionConstants.MAX_SINGLE_TAG_AMBIGUITY;
-  }
-
-  /** 仅当观测为单 Tag 时返回其 PnP 模糊度；多 Tag 解算天然无二义性，返回 0.0。 */
-  private static double extractSingleTagAmbiguity(PoseEstimate estimate) {
-    if (estimate == null
-        || estimate.tagCount != 1
-        || estimate.rawFiducials == null
-        || estimate.rawFiducials.length == 0) {
-      return 0.0;
+    if (estimate.rawFiducials == null
+        || estimate.rawFiducials.length == 0
+        || estimate.rawFiducials[0] == null
+        || !Double.isFinite(estimate.rawFiducials[0].ambiguity)) {
+      return Double.POSITIVE_INFINITY;
     }
     return estimate.rawFiducials[0].ambiguity;
-  }
-
-  private static boolean isSingleTagAmbiguityAcceptable(PoseEstimate estimate) {
-    return extractSingleTagAmbiguity(estimate) <= VisionConstants.MAX_SINGLE_TAG_AMBIGUITY;
-  }
-
-  public TargetObservation getLatestObservation() {
-    return latestObservation;
   }
 }

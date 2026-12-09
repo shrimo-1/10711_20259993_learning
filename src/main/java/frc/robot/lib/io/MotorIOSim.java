@@ -103,6 +103,7 @@ public class MotorIOSim implements MotorIO {
     sim.update(0.02);
 
     inputs.connected = true;
+    inputs.positionValid = true;
     inputs.positionRad = sim.getAngularPositionRad();
     inputs.velocityRadPerSec = sim.getAngularVelocityRadPerSec();
     inputs.appliedVolts = appliedVolts;

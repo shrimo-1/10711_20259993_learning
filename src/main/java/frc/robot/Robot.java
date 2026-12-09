@@ -4,6 +4,7 @@
 
 package frc.robot;
 
+import com.ctre.phoenix6.SignalLogger;
 import edu.wpi.first.wpilibj2.command.Command;
 import edu.wpi.first.wpilibj2.command.CommandScheduler;
 import frc.robot.commands.StowArmCommand.StowArmCommand;
@@ -23,8 +24,10 @@ public class Robot extends LoggedRobot {
   private final RobotContainer m_robotContainer;
 
   public Robot() {
-    // 仅使用 WPILOGWriter（自动检测 U 盘）与 NT4 实时回传，不向 roboRIO 内部闪存写大日志。
-    Logger.recordMetadata("ProjectName", "CoralPlacer9993");
+    // 禁用 Phoenix 6 Hoot 自动写盘，避免 roboRIO 2 未插 U 盘时向内部闪存 /home/lvuser/logs 持续写文件；
+    // 统一使用 AdvantageKit WPILOGWriter（自动检测 U 盘 /U/logs）与 NT4 实时回传。
+    SignalLogger.enableAutoLogging(false);
+    Logger.recordMetadata("ProjectName", "10711_20259993_learning");
 
     Logger.addDataReceiver(new WPILOGWriter());
     Logger.addDataReceiver(new NT4Publisher());

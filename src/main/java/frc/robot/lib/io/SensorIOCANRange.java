@@ -124,22 +124,46 @@ public class SensorIOCANRange implements SensorIO {
 
   @Override
   public void updateInputs(SensorIOInputs inputs) {
-    var status = BaseStatusSignal.refreshAll(distance, signalStrength, isDetected);
+    // reportError=false 关闭同步 JNI 报错刷屏，断连由 connectedDebouncer + Alert 统一上报。
+    var status = BaseStatusSignal.refreshAll(false, distance, signalStrength, isDetected);
+    applySample(
+        inputs,
+        status.isOK(),
+        distance.getValueAsDouble(),
+        signalStrength.getValueAsDouble(),
+        Boolean.TRUE.equals(isDetected.getValue()),
+        config,
+        connectedDebouncer,
+        triggerDebouncer);
+  }
 
-    inputs.connected = connectedDebouncer.calculate(status.isOK());
-    inputs.distanceMeters = distance.getValueAsDouble(); // meters (Phoenix6 SI default)
-    inputs.signalStrength = signalStrength.getValueAsDouble();
-    inputs.isDetected = Boolean.TRUE.equals(isDetected.getValue());
+  /** 将单帧 CANrange 采样写入 inputs：刷新失败当拍立即清除阳性触发，避免缓存旧值误触发 HOLDING。 */
+  public static void applySample(
+      SensorIOInputs inputs,
+      boolean sampleOk,
+      double distanceMeters,
+      double signalStrength,
+      boolean rawDetected,
+      SensorIOCANRangeConfig config,
+      Debouncer connectedDebouncer,
+      Debouncer triggerDebouncer) {
+    inputs.connected = connectedDebouncer.calculate(sampleOk);
+    if (!sampleOk) {
+      inputs.isDetected = false;
+      triggerDebouncer.calculate(false);
+      inputs.isTriggered = false;
+      return;
+    }
 
-    // Reject invalid readings (device reports 0 when the measurement is not valid) and
-    // readings with too weak a return signal, then gate on the distance band.
+    inputs.distanceMeters = distanceMeters;
+    inputs.signalStrength = signalStrength;
+    inputs.isDetected = rawDetected;
+
     boolean readingValid =
-        inputs.distanceMeters > config.minDistanceMeters
-            && inputs.signalStrength >= config.minSignalStrength;
+        distanceMeters > config.minDistanceMeters && signalStrength >= config.minSignalStrength;
     double triggerDistance =
-        config.maxDistanceMeters
-            + (inputs.isTriggered ? config.triggerHysteresisMeters : 0.0);
-    boolean withinRange = readingValid && inputs.distanceMeters <= triggerDistance;
+        config.maxDistanceMeters + (inputs.isTriggered ? config.triggerHysteresisMeters : 0.0);
+    boolean withinRange = readingValid && distanceMeters <= triggerDistance;
     inputs.isTriggered = triggerDebouncer.calculate(withinRange);
   }
 }

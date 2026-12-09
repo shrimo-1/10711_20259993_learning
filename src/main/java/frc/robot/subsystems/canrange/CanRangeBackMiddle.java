@@ -48,6 +48,6 @@ public class CanRangeBackMiddle extends SubsystemBase {
   }
 
   public boolean hasGamePiece() {
-    return inputs.isTriggered;
+    return inputs.connected && inputs.isTriggered;
   }
 }

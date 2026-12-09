@@ -203,6 +203,7 @@ public class IntakeInCommand extends Command {
           if (!intakeHeld) {
             enterRetracting(now);
           } else {
+            pivot.resetStallTimer();
             state = backMiddleSensor.hasGamePiece() ? State.HOLDING : State.INTAKING;
           }
         } else if (!Double.isNaN(retractForIntakeEnteredTimeSec)
@@ -219,18 +220,28 @@ public class IntakeInCommand extends Command {
       }
 
       case INTAKING -> {
-        pivot.resetStallTimer();
         if (!intakeHeld) {
           enterRetracting(now);
+        } else if (pivot.checkStallTimeout(now)) {
+          abortOnPivotStall();
         } else if (backMiddleSensor.hasGamePiece()) {
+          pivot.resetStallTimer();
           state = State.HOLDING;
           applySafeLiftOutputs(
               IntakeInCommandConstants.HOLD_PIVOT_DEGREES,
               IntakeInCommandConstants.HOLD_WRIST_DEGREES);
         } else {
           extension.in();
-          pivot.setAngle(IntakeInCommandConstants.INTAKE_PIVOT_DEGREES);
-          wrist.setAngle(IntakeInCommandConstants.INTAKE_WRIST_DEGREES);
+          if (pivot.hasValidPositionFeedback()) {
+            pivot.setAngle(IntakeInCommandConstants.INTAKE_PIVOT_DEGREES);
+          } else {
+            pivot.stop();
+          }
+          if (wrist.hasValidPositionFeedback()) {
+            wrist.setAngle(IntakeInCommandConstants.INTAKE_WRIST_DEGREES);
+          } else {
+            wrist.stop();
+          }
           intakeHorizontal.in();
           intakeLeft.set(IntakeConstants.INTAKE_ROLLER_VOLTS);
           intakeRight.set(IntakeConstants.INTAKE_ROLLER_VOLTS);
@@ -276,10 +287,11 @@ public class IntakeInCommand extends Command {
           state = State.DONE;
         } else if (timedOut) {
           retractTimedOut = true;
-          if (!pivot.atAngle(
-              IntakeInCommandConstants.END_PIVOT_DEGREES,
-              ScoreCoralCommandConstants.STOW_PIVOT_TOLERANCE_DEG)) {
-            pivot.stop();
+          pivot.handleMotionTimeout(IntakeInCommandConstants.END_PIVOT_DEGREES);
+          if (!wrist.isWithinAngleBand(
+              ScoreCoralCommandConstants.STOW_WRIST_MIN_DEGREES,
+              ScoreCoralCommandConstants.STOW_WRIST_MAX_DEGREES)) {
+            wrist.handleMotionTimeout();
           }
           state = State.DONE;
         }
@@ -341,34 +353,38 @@ public class IntakeInCommand extends Command {
   }
 
   private void captureRetractHoldAngles() {
-    retractHoldPivotDeg = pivot.isConnected() ? pivot.getAngleDegrees() : Double.NaN;
-    retractHoldWristDeg = wrist.isConnected() ? wrist.getAngleDegrees() : Double.NaN;
+    retractHoldPivotDeg = pivot.hasValidPositionFeedback() ? pivot.getAngleDegrees() : Double.NaN;
+    retractHoldWristDeg = wrist.hasValidPositionFeedback() ? wrist.getAngleDegrees() : Double.NaN;
   }
 
   private void commandRetractExtensionOnly() {
-    if (extension.hasValidPositionFeedback()) {
-      extension.retract();
-    } else {
-      extension.stop();
-    }
-    if (!Double.isNaN(retractHoldPivotDeg) && pivot.isConnected()) {
+    extension.holdRetracted(pivot.hasValidPositionFeedback(), pivot.getAngleDegrees());
+    if (!Double.isNaN(retractHoldPivotDeg) && pivot.hasValidPositionFeedback()) {
       pivot.setAngle(retractHoldPivotDeg);
     } else {
       pivot.stop();
     }
-    if (!Double.isNaN(retractHoldWristDeg) && wrist.isConnected()) {
+    if (!Double.isNaN(retractHoldWristDeg) && wrist.hasValidPositionFeedback()) {
       wrist.setAngle(retractHoldWristDeg);
     } else {
       wrist.stop();
     }
   }
 
-  /** 安全抬臂输出：低位 Brake 防伸缩臂顶出、停全滚轮、抬起 Pivot，仅在 Pivot 离地后才收回 Wrist。 */
+  /** 安全抬臂输出：低位 Brake 防伸缩臂顶出、停全滚轮、抬起 Pivot，仅在 Pivot 反馈有效且离地后才收回 Wrist。 */
   private void applySafeLiftOutputs(double targetPivotDegrees, double targetWristDegrees) {
-    extension.holdRetracted(pivot.getAngleDegrees());
+    extension.holdRetracted(pivot.hasValidPositionFeedback(), pivot.getAngleDegrees());
     stopAllRollers();
-    pivot.setAngle(targetPivotDegrees);
-    if (pivot.getAngleDegrees() >= IntakeInCommandConstants.SAFE_WRIST_RETRACT_MIN_PIVOT_DEGREES) {
+    if (pivot.hasValidPositionFeedback()) {
+      pivot.setAngle(targetPivotDegrees);
+    } else {
+      pivot.stop();
+    }
+    if (!wrist.hasValidPositionFeedback()) {
+      wrist.stop();
+    } else if (pivot.hasValidPositionFeedback()
+        && pivot.getAngleDegrees()
+            >= IntakeInCommandConstants.SAFE_WRIST_RETRACT_MIN_PIVOT_DEGREES) {
       wrist.setAngle(targetWristDegrees);
     }
   }

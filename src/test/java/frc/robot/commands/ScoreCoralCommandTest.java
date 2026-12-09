@@ -89,7 +89,7 @@ class ScoreCoralCommandTest {
     assertEquals(59, CanRangeConstants.RIGHT_ID);
     assertEquals(62, CanRangeConstants.LEFT_ID);
     assertEquals(2.5, ScoreCoralCommandConstants.STOW_EXTENSION_TIMEOUT_SEC, 1e-9);
-    assertEquals(2.8, ScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC, 1e-9);
+    assertEquals(3.5, ScoreCoralCommandConstants.STOW_ARM_TIMEOUT_SEC, 1e-9);
   }
 
   @Test
@@ -892,9 +892,13 @@ class ScoreCoralCommandTest {
     double[] simTime = {1.0};
     AtomicBoolean held = new AtomicBoolean(true);
 
-    // 1) 伸臂态（0.60m）启动吸球进入 RETRACT_FOR_INTAKE 后立刻松手 -> 必须先缩回，绝不带长臂转 Pivot
+    // 1) 伸臂态（0.60m）启动吸球进入 RETRACT_FOR_INTAKE 后立刻松手 -> 必须先缩回并保持当前角，绝不带长臂转往 END 60°
     extensionIo.positionRot = 0.60 * ExtensionConstants.ROTATIONS_PER_METER;
+    pivotIo.positionRot = 45.0 / 360.0;
+    wristIo.positionRot = 60.0 / 360.0;
     extension.periodic();
+    pivot.periodic();
+    wrist.periodic();
     IntakeInCommand cmd =
         new IntakeInCommand(
             held::get,
@@ -915,10 +919,10 @@ class ScoreCoralCommandTest {
     simTime[0] += 0.02;
     cmd.execute();
     assertEquals(IntakeInCommand.State.RETRACT_FOR_INTAKE, cmd.getState());
-    assertEquals(0, pivotIo.positionSetCalls);
-    assertEquals(0, wristIo.positionSetCalls);
+    assertEquals(45.0 / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(60.0 / 360.0, wristIo.lastPositionSetpointRot, 1e-6);
 
-    // 缩回至安全阈值以内后，才切入 RETRACTING 抬起 Pivot
+    // 缩回至安全阈值以内后，才切入 RETRACTING 抬起 Pivot 到 END 60°
     extensionIo.positionRot = 0.08 * ExtensionConstants.ROTATIONS_PER_METER;
     extension.periodic();
     simTime[0] += 0.02;
@@ -929,10 +933,11 @@ class ScoreCoralCommandTest {
         pivotIo.lastPositionSetpointRot,
         1e-6);
 
-    // 2) 伸缩臂卡死在 0.80m 超时 -> 停止伸缩臂报故障直接 DONE，绝不翻 Pivot
+    // 2) 伸缩臂卡死在 0.80m 超时 -> 停止伸缩臂报故障直接 DONE，保持当前 45° 绝不翻向 END 60°
     extensionIo.positionRot = 0.80 * ExtensionConstants.ROTATIONS_PER_METER;
+    pivotIo.positionRot = 45.0 / 360.0;
     extension.periodic();
-    pivotIo.positionSetCalls = 0;
+    pivot.periodic();
     held.set(false);
     simTime[0] = 10.0;
     IntakeInCommand jammed =
@@ -954,7 +959,7 @@ class ScoreCoralCommandTest {
     assertEquals(IntakeInCommand.State.DONE, jammed.getState());
     assertTrue(jammed.isExtensionRetractAborted());
     assertTrue(extensionIo.stopped);
-    assertEquals(0, pivotIo.positionSetCalls);
+    assertEquals(45.0 / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
   }
 
   @Test
@@ -1147,6 +1152,8 @@ class ScoreCoralCommandTest {
 
     extensionIo.positionRot = 0.0;
     pivotIo.positionRot = 10.0 / 360.0;
+    pivotIo.velocityRotPerSec = 0.05;
+    pivotIo.statorCurrentAmps = 18.0;
     extension.periodic();
     pivot.periodic();
     simTime[0] = 40.0;
@@ -1160,7 +1167,7 @@ class ScoreCoralCommandTest {
             false,
             0.35,
             2.5,
-            2.8,
+            3.5,
             extension,
             pivot,
             wrist,
@@ -1171,9 +1178,14 @@ class ScoreCoralCommandTest {
     simTime[0] += ScoreCoralCommandConstants.PIVOT_BEFORE_EXTEND_TIMEOUT_SEC + 0.1;
     pivotBeforeExtendTimeout.execute();
     assertEquals(State.DONE, pivotBeforeExtendTimeout.getState());
-    assertTrue(pivotIo.stopped);
+    // 非堵转超时锁在当前角维持闭环不泄力，不再强追目标角
+    assertFalse(pivotIo.stopped);
+    assertEquals(10.0 / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
 
-    pivotIo.positionRot = 30.0 / 360.0;
+    // 非堵转 STOW_ARM 超时必须维持 60° 闭环重力前馈，绝不半空断力砸地
+    pivotIo.positionRot = 35.0 / 360.0;
+    pivotIo.velocityRotPerSec = 0.08;
+    pivotIo.statorCurrentAmps = 16.0;
     pivotIo.stopped = false;
     pivot.periodic();
     simTime[0] = 50.0;
@@ -1204,10 +1216,109 @@ class ScoreCoralCommandTest {
     simTime[0] += 1.05;
     stowArmTimeout.execute();
     assertEquals(State.DONE, stowArmTimeout.getState());
+    assertFalse(pivotIo.stopped);
+    assertEquals(
+        ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0,
+        pivotIo.lastPositionSetpointRot,
+        1e-6);
+
+    // 堵转态触发 STOW_ARM 超时（即时电流已顶满且速度归零）则立即停机保护电机
+    pivotIo.positionRot = 12.0 / 360.0;
+    pivotIo.velocityRotPerSec = 0.0;
+    pivotIo.statorCurrentAmps = PivotConstants.STALL_CURRENT_THRESHOLD_AMPS + 10.0;
+    pivot.periodic();
+    simTime[0] = 60.0;
+    ScoreCoralCommand stalledStowTimeout =
+        new ScoreCoralCommand(
+            CoralLevel.L2,
+            () -> false,
+            () -> false,
+            cancel::get,
+            () -> simTime[0],
+            false,
+            0.35,
+            2.5,
+            0.3,
+            extension,
+            pivot,
+            wrist,
+            left,
+            right);
+    stalledStowTimeout.initialize();
+    cancel.set(true);
+    simTime[0] += 0.02;
+    stalledStowTimeout.execute();
+    cancel.set(false);
+    simTime[0] += 0.02;
+    stalledStowTimeout.execute();
+    assertEquals(State.STOW_ARM, stalledStowTimeout.getState());
+    simTime[0] += 0.35;
+    stalledStowTimeout.execute();
+    assertEquals(State.DONE, stalledStowTimeout.getState());
     assertTrue(pivotIo.stopped);
   }
 
+  @Test
+  void intakeInIntakingPhaseTripsPivotStallProtectionAfterContinuousStall() {
+    FakeMotorIO extensionIo = new FakeMotorIO();
+    FakeMotorIO pivotIo = new FakeMotorIO();
+    FakeMotorIO wristIo = new FakeMotorIO();
+    FakeMotorIO horizontalIo = new FakeMotorIO();
+    FakeMotorIO leftIo = new FakeMotorIO();
+    FakeMotorIO rightIo = new FakeMotorIO();
+    FakeSensorIO sensorIo = new FakeSensorIO();
+
+    Extension extension = new Extension(extensionIo);
+    Pivot pivot = new Pivot(pivotIo);
+    Wrist wrist = new Wrist(wristIo);
+    IntakeHorizontal horizontal = new IntakeHorizontal(horizontalIo);
+    IntakeLeft left = new IntakeLeft(leftIo);
+    IntakeRight right = new IntakeRight(rightIo);
+    CanRangeBackMiddle sensor = new CanRangeBackMiddle(sensorIo);
+
+    double[] simTime = {10.0};
+    extensionIo.positionRot = 0.0;
+    pivotIo.positionRot = 2.0 / 360.0;
+    pivotIo.statorCurrentAmps = PivotConstants.STALL_CURRENT_THRESHOLD_AMPS + 15.0;
+    pivotIo.velocityRotPerSec = 0.0;
+    extension.periodic();
+    pivot.periodic();
+    wrist.periodic();
+    sensor.periodic();
+
+    IntakeInCommand cmd =
+        new IntakeInCommand(
+            () -> true,
+            () -> simTime[0],
+            IntakeInCommandConstants.RETRACT_TIMEOUT_SEC,
+            false,
+            extension,
+            pivot,
+            wrist,
+            horizontal,
+            left,
+            right,
+            sensor);
+    cmd.initialize();
+    assertEquals(IntakeInCommand.State.INTAKING, cmd.getState());
+
+    // 持续按住 LB 在 INTAKING 阶段连续堵转满 0.6s：计时器不得被每拍清零，须立刻停机保护
+    for (int i = 0; i < 40 && !cmd.isFinished(); i++) {
+      simTime[0] += 0.02;
+      cmd.execute();
+    }
+    assertEquals(IntakeInCommand.State.DONE, cmd.getState());
+    assertTrue(cmd.isPivotStallAborted());
+    assertTrue(pivotIo.stopped);
+    assertTrue(extensionIo.stopped);
+    assertTrue(wristIo.stopped);
+    assertTrue(horizontalIo.stopped);
+    assertTrue(leftIo.stopped);
+    assertTrue(rightIo.stopped);
+  }
+
   private static final class FakeMotorIO implements MotorIO {
+    boolean positionValid = true;
     double positionRot = 0.0;
     double velocityRotPerSec = 0.0;
     double statorCurrentAmps = 0.0;
@@ -1220,6 +1331,7 @@ class ScoreCoralCommandTest {
     @Override
     public void updateInputs(MotorIOInputs inputs) {
       inputs.connected = true;
+      inputs.positionValid = positionValid;
       inputs.positionRad = Units.rotationsToRadians(positionRot);
       inputs.velocityRadPerSec = Units.rotationsToRadians(velocityRotPerSec);
       inputs.statorCurrentAmps = statorCurrentAmps;

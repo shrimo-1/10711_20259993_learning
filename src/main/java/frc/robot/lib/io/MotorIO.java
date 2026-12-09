@@ -20,6 +20,8 @@ public interface MotorIO {
   @AutoLog
   public static class MotorIOInputs {
     public boolean connected = false;
+    /** 本周期位置状态帧是否真实有效刷新（不经 0.5s 下降沿去抖，专供运动安全联锁使用）。 */
+    public boolean positionValid = false;
     public double positionRad = 0.0;
     public double velocityRadPerSec = 0.0;
     public double appliedVolts = 0.0;

@@ -1,39 +1,77 @@
 package frc.robot.subsystems.vision;
 
-/** Limelight MegaTag1 视觉定位与距离置信度查表常量。 */
+/** Limelight MegaTag2 全场视觉定位与距离标准差查表常量（配套 2025 Reefscape AndyMark .fmap）。 */
 public final class VisionConstants {
   public static final String LIMELIGHT_NAME = "limelight";
 
-  /** 机器人高速运动或快速旋转时视觉易产生运动模糊，超过阈值则跳过当帧融合。 */
+  /** Limelight 4 IMU 模式 1：使用外部 Pigeon2 航向并同步 seed 内部 IMU。 */
+  public static final int LIMELIGHT_IMU_MODE_EXTERNAL_AND_SEED = 1;
+
+  /** 机器人高速运动或快速旋转时视觉易产生运动模糊，超过阈值则跳过当帧 MegaTag2 融合。 */
   public static final double MAX_LINEAR_SPEED_MPS = 2.0;
 
   public static final double MAX_ANGULAR_SPEED_RAD_PER_SEC = 2.5;
 
+  /** 自动用 MegaTag1 初始化地图坐标系时，要求底盘基本静止的最大速度门槛。 */
+  public static final double SEED_MAX_LINEAR_SPEED_MPS = 0.15;
+
+  public static final double SEED_MAX_ANGULAR_SPEED_RAD_PER_SEC = 0.25;
+
   /** 超出该距离的 AprilTag 噪声过大，直接丢弃。 */
   public static final double MAX_VALID_DISTANCE_METERS = 4.0;
 
-  /** 单 Tag 时 PnP 模糊度高于该阈值则丢弃，兼顾边缘视角识别与防视角翻转跳变。 */
-  public static final double MAX_SINGLE_TAG_AMBIGUITY = 0.45;
+  /** 静止初始化（MegaTag1）时的单 Tag 模糊度上限，严格拦截视角镜像翻转。 */
+  public static final double MAX_SEED_SINGLE_TAG_AMBIGUITY = 0.30;
 
-  /** 航向完全信任 Pigeon2 陀螺仪（与 Offseason / 原 9993 一致），避免单 Tag PnP 与 POV Up 冲突。 */
+  /** 静止初始化需连续收到相互自洽的 MegaTag1 帧数，避免单帧偶发跳变错误重设航向。 */
+  public static final int SEED_REQUIRED_CONSISTENT_FRAMES = 3;
+
+  /** 静止初始化相邻帧一致性容差（米 / 度），同时用于限制与窗口首帧的累计漂移。 */
+  public static final double SEED_MAX_FRAME_JUMP_METERS = 0.25;
+
+  public static final double SEED_MAX_FRAME_JUMP_DEG = 10.0;
+
+  /** 静止初始化单帧最大曝光年龄与窗口内允许的最大帧间隔（秒），防止陈旧帧或跨断档拼接。 */
+  public static final double SEED_MAX_FRAME_AGE_SEC = 0.30;
+
+  public static final double SEED_MAX_FRAME_GAP_SEC = 0.50;
+
+  /** MegaTag2 单帧最大曝光年龄、重锚后最小等待缓冲及历史航向/XY 一致性门控。 */
+  public static final double MT2_MAX_FRAME_AGE_SEC = 0.30;
+
+  public static final double MT2_POST_SEED_SETTLE_SEC = 0.08;
+
+  public static final double MT2_MAX_YAW_MISMATCH_DEG = 5.0;
+
+  public static final double MT2_MAX_ODOMETRY_JUMP_METERS = 2.0;
+
+  /** Disabled 静止时，若视觉稳定位姿与当前底盘位姿相差超过该阈值（如练习室搬动木架或抱车换向），自动重锚。 */
+  public static final double DISABLED_RESEED_DISTANCE_METERS = 0.40;
+
+  public static final double DISABLED_RESEED_ANGLE_DEG = 12.0;
+
+  /** 2025 Reefscape AndyMark 合法场地坐标边界（留 0.5 m 容差，拦截异常飞点）。 */
+  public static final double FIELD_MIN_X_METERS = -0.5;
+
+  public static final double FIELD_MAX_X_METERS = 18.0;
+
+  public static final double FIELD_MIN_Y_METERS = -0.5;
+
+  public static final double FIELD_MAX_Y_METERS = 9.0;
+
+  /** 航向完全信任 Pigeon2 陀螺仪（与 2026Rebuilt-Offseason 一致），避免视觉航向噪声干扰底盘。 */
   public static final double THETA_STD_DEV_RAD = 99999999.0;
 
-  /**
-   * 是否启用 MegaTag1 场坐标（.fmap）里程计融合。
-   * 练习室自由摆放木箱时，木箱物理朝向与开机陀螺仪存在固定夹角（实测相差约 116°），
-   * 强行把官方 .fmap 绝对 XY 融进底盘里程计会与轮子推算互相撕扯，导致对准拉偏甚至撞箱。
-   * 练习架场景默认关闭（仅保留 targetpose_robotspace 局部对准 + 干净的 100Hz 轮子里程计，roboRIO CAN 2.0）；
-   * 到正式赛场对齐 .fmap 地图后改为 true 即可启用下方 DISTANCE_TO_XY_STD_DEV 距离置信度融合。
-   */
-  public static final boolean ENABLE_MEGATAG1_ODOMETRY_FUSION = false;
+  /** 多 Tag 时 XY 标准差下限（米），避免过度覆盖轮子里程计导致抽动。 */
+  public static final double MIN_XY_STD_DEV_METERS = 0.03;
 
   /** 超过该时间 Limelight 心跳（hb）未变化即判定断连（微秒）。 */
   public static final long CONNECTED_TIMEOUT_US = 250_000L;
 
   /**
-   * 距离 -> XY 位置置信度标准差（deviation）查找数组。
+   * 距离 -> 单 Tag XY 位置标准差（米）查找数组。
    * 每行格式：{ 距离(m), xyStdDev(m) }，按距离严格升序排列，查询时分段线性插值。
-   * 距离越近标准差越小（越信任视觉），距离越远标准差越大。
+   * 距离越近标准差越小（越信任视觉），距离越远标准差越大（越信任轮子里程计积分）。
    */
   public static final double[][] DISTANCE_TO_XY_STD_DEV = {
     {0.5, 0.05},
@@ -43,38 +81,7 @@ public final class VisionConstants {
     {4.0, 1.50}
   };
 
-  /**
-   * Limelight targetpose_robotspace 6 维数组的坐标轴约定。
-   * 实车已于 Disabled 下实测核对（约 1m 左偏与理想右侧放球截图）：
-   * - OPENCV_Z_FORWARD: [tx右正, ty下正, tz前正, pitch, yaw(绕下轴), roll]（实车验证吻合）
-   * - ROBOT_X_FORWARD_YAW5: [x前正, y右正, z上正, roll, pitch, yaw(绕上轴)]
-   * - ROBOT_X_FORWARD_YAW4: [x前正, y右正, z上正, pitch, yaw(绕下轴), roll]
-   */
-  public enum TargetPoseAxisConvention {
-    OPENCV_Z_FORWARD(2, 0, -1.0, 4, -1.0),
-    ROBOT_X_FORWARD_YAW5(0, 1, -1.0, 5, 1.0),
-    ROBOT_X_FORWARD_YAW4(0, 1, -1.0, 4, -1.0);
-
-    public final int forwardIndex;
-    public final int lateralIndex;
-    public final double leftSign;
-    public final int yawIndex;
-    public final double yawSign;
-
-    TargetPoseAxisConvention(
-        int forwardIndex, int lateralIndex, double leftSign, int yawIndex, double yawSign) {
-      this.forwardIndex = forwardIndex;
-      this.lateralIndex = lateralIndex;
-      this.leftSign = leftSign;
-      this.yawIndex = yawIndex;
-      this.yawSign = yawSign;
-    }
-  }
-
-  public static final TargetPoseAxisConvention TARGET_AXIS_CONVENTION =
-      TargetPoseAxisConvention.OPENCV_Z_FORWARD;
-
-  /** 根据距离（米）从数组线性插值返回 XY 位置标准差（米）。 */
+  /** 根据距离（米）从数组线性插值返回单 Tag XY 标准差（米）。 */
   public static double interpolateXYStdDev(double distanceMeters) {
     double[][] table = DISTANCE_TO_XY_STD_DEV;
     if (distanceMeters <= table[0][0]) {
@@ -93,6 +100,21 @@ public final class VisionConstants {
       }
     }
     return table[last][1];
+  }
+
+  /** 按平均 Tag 距离与可见 Tag 数量计算 XY 融合标准差（多 Tag 自动提升置信度）。 */
+  public static double computeXYStdDev(double avgTagDistanceMeters, int tagCount) {
+    double baseStdDev = interpolateXYStdDev(avgTagDistanceMeters);
+    int safeTagCount = Math.max(1, tagCount);
+    return Math.max(MIN_XY_STD_DEV_METERS, baseStdDev / Math.sqrt(safeTagCount));
+  }
+
+  /** 判断视觉位姿是否落在合理的 2025 Reefscape 场地范围内。 */
+  public static boolean isWithinFieldBounds(double xMeters, double yMeters) {
+    return xMeters >= FIELD_MIN_X_METERS
+        && xMeters <= FIELD_MAX_X_METERS
+        && yMeters >= FIELD_MIN_Y_METERS
+        && yMeters <= FIELD_MAX_Y_METERS;
   }
 
   private VisionConstants() {}

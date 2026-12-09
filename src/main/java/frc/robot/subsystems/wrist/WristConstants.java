@@ -18,6 +18,10 @@ public final class WristConstants {
 
   public static final double ANGLE_TOLERANCE_DEG = 4.0;
 
+  /** 手腕超时卡阻判定阈值（高电流低速时立即停机撤销闭环请求）。 */
+  public static final double STALL_CURRENT_THRESHOLD_AMPS = 25.0;
+  public static final double STALL_MAX_VELOCITY_ROT_PER_SEC = 0.02;
+
   // 第一档 1/2 比赛速度 Motion Magic 参数（初测值：0.5 / 1.0；原比赛满速：1.3 rot/s, 2.6 rot/s^2）
   public static final double MOTION_MAGIC_CRUISE_VEL_ROT_PER_SEC = 0.75;
   public static final double MOTION_MAGIC_ACCEL_ROT_PER_SEC_SQ = 1.5;
