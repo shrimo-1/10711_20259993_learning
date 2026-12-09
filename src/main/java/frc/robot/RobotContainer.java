@@ -11,6 +11,8 @@ import static edu.wpi.first.units.Units.RotationsPerSecond;
 import com.ctre.phoenix6.swerve.SwerveModule.DriveRequestType;
 import com.ctre.phoenix6.swerve.SwerveRequest;
 import com.pathplanner.lib.auto.AutoBuilder;
+import edu.wpi.first.math.geometry.Pose2d;
+import edu.wpi.first.wpilibj.DriverStation;
 import edu.wpi.first.wpilibj.smartdashboard.SmartDashboard;
 import edu.wpi.first.wpilibj2.command.Command;
 import edu.wpi.first.wpilibj2.command.CommandScheduler;
@@ -19,6 +21,7 @@ import edu.wpi.first.wpilibj2.command.button.CommandXboxController;
 import frc.robot.commands.AutoScoreCoralCommand.AutoScoreCoralCommand;
 import frc.robot.commands.AutoScoreCoralCommand.AutoScoreCoralCommandConstants;
 import frc.robot.commands.AutoScoreCoralCommand.AutoScoreCoralCommandConstants.BranchSide;
+import frc.robot.commands.AutoScoreCoralCommand.ReefTargetResolver;
 import frc.robot.commands.IntakeInCommand.IntakeInCommand;
 import frc.robot.commands.ScoreCoralCommand.ScoreCoralCommand;
 import frc.robot.commands.ScoreCoralCommand.ScoreCoralCommandConstants.CoralLevel;
@@ -46,6 +49,7 @@ import org.littletonrobotics.junction.networktables.LoggedDashboardChooser;
  * 手柄按键总览（Xbox Controller 0）：
  * - 左摇杆 / 右摇杆 X：场坐标底盘平移 / 旋转
  * - POV Up：将当前车头方向设为操作手摇杆正前方（只改摇杆视角，不篡改 MegaTag2 地图坐标系，全自动期间屏蔽）
+ * - Back（仅 Disabled 生效）：车头正对练习室 Tag 7 物理摆正后，一键按地图精确法线校准底盘航向并由 MegaTag2 自动拉准 XY
  * - POV Left / POV Right：切换全自动放球预设档位为 L2 / L3（默认 L2，Disabled 下也可切换）
  * - Left Trigger / Right Trigger（按住）：360° 全局位姿全自动放序列（左/右支杆对准 + 并行抬臂 + 自动吐球 + 自动收回）
  * - Left Bumper（按住）：地面吸取 Coral，松开自动安全抬臂收回
@@ -98,6 +102,8 @@ public class RobotContainer {
     Objects.requireNonNull(CanRangeLeft.mInstance);
     Objects.requireNonNull(CanRangeRight.mInstance);
     Objects.requireNonNull(Vision.mInstance);
+    // 开机阶段提前加载 2025 AndyMark AprilTag 地图 JSON，避免首次按 LT/RT 时在主循环卡顿 4~5 秒。
+    ReefTargetResolver.preload();
   }
 
   private void configureBindings() {
@@ -114,6 +120,29 @@ public class RobotContainer {
                       if (isHeadingResetAllowed(
                           CommandScheduler.getInstance().requiring(drivetrain))) {
                         drivetrain.setCurrentHeadingAsOperatorForward();
+                      }
+                    })
+                .ignoringDisable(true));
+
+    // 2.5 Back（仅 Disabled 生效）：车头物理正对练习室 Tag 7 后一键写入精确地图航向（180°），
+    // 绕过单 Tag MegaTag1 PnP 航向误差；随后 0.08s 由 MegaTag2 自动收敛 XY 位置。
+    controller
+        .back()
+        .onTrue(
+            Commands.runOnce(
+                    () -> {
+                      if (DriverStation.isDisabled()) {
+                        ReefTargetResolver.getTagPose2d(
+                                AutoScoreCoralCommandConstants.PRACTICE_REEF_TAG_ID)
+                            .ifPresent(
+                                tagPose -> {
+                                  Pose2d referencePose =
+                                      ReefTargetResolver.computeTargetPoseForTag(tagPose, 1.0, 0.0);
+                                  Vision.mInstance.calibrateHeading(
+                                      drivetrain,
+                                      referencePose.getRotation(),
+                                      referencePose.getTranslation());
+                                });
                       }
                     })
                 .ignoringDisable(true));

@@ -42,8 +42,8 @@ public final class ScoreCoralCommandConstants {
   public static final double STOW_PIVOT_DEGREES = 60.0;
   public static final double STOW_WRIST_DEGREES = 30.0;
 
-  /** 收回态实用容差：容纳伸缩臂静态偏差与 Wrist 向下重力下垂（实测目标 30° 下垂至 11°~20°），上限仍严格把关防止早退。 */
-  public static final double STOW_EXTENSION_TOLERANCE_METERS = 0.06;
+  /** 收回态实用容差：容纳伸缩臂 kG 稳态残差（实测 0.061~0.087 m，仍低于 0.12 m 安全翻转门槛）与 Wrist 向下重力下垂。 */
+  public static final double STOW_EXTENSION_TOLERANCE_METERS = 0.10;
 
   public static final double STOW_PIVOT_TOLERANCE_DEG = 3.0;
   public static final double STOW_WRIST_MIN_DEGREES = 8.0;

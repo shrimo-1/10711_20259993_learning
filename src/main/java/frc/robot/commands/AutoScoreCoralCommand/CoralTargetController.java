@@ -18,8 +18,6 @@ import edu.wpi.first.math.trajectory.TrapezoidProfile;
 public final class CoralTargetController {
   private static final double MIN_VECTOR_DISTANCE_METERS = 1e-6;
   private static final double LOOP_PERIOD_SEC = 0.02;
-  /** 制动包络保守系数：留出 20% 加速度裕度给轮子执行滞后，防止末端超调撞箱。 */
-  private static final double BRAKE_ACCEL_UTILIZATION = 0.80;
 
   /** 木架背面分段绕行阶段：先横移出走廊，再沿外通道过面，整车回到正面安全区后解除。 */
   public enum BypassPhase {
@@ -122,15 +120,30 @@ public final class CoralTargetController {
 
     double desiredVx = 0.0;
     double desiredVy = 0.0;
-    double normalBrakeAccel =
-        AutoScoreCoralCommandConstants.MAX_LINEAR_ACCEL_MPS_SQ * BRAKE_ACCEL_UTILIZATION;
+    double normalBrakeAccel = AutoScoreCoralCommandConstants.APPROACH_BRAKE_DECEL_MPS_SQ;
+    double latencySec = AutoScoreCoralCommandConstants.CONTROL_LATENCY_COMPENSATION_SEC;
+    double measuredLinearSpeed =
+        measuredFieldSpeeds != null
+            ? Math.hypot(measuredFieldSpeeds.vxMetersPerSecond, measuredFieldSpeeds.vyMetersPerSecond)
+            : Math.hypot(prevVxField, prevVyField);
+    double measuredAbsOmega =
+        measuredFieldSpeeds != null
+            ? Math.abs(measuredFieldSpeeds.omegaRadiansPerSecond)
+            : Math.abs(prevOmegaRadPerSec);
     if (distance > MIN_VECTOR_DISTANCE_METERS) {
       double linearSpeed = AutoScoreCoralCommandConstants.TRANSLATION_KP * distance;
-      double brakeSpeed = Math.sqrt(2.0 * normalBrakeAccel * distance);
+      double stictionFloor =
+          computeTranslationStictionFloorMps(distance)
+              * computeSpeedGate(
+                  measuredLinearSpeed,
+                  AutoScoreCoralCommandConstants.STICTION_ASSIST_SPEED_FULL_MPS,
+                  AutoScoreCoralCommandConstants.STICTION_ASSIST_SPEED_ZERO_MPS);
+      double brakeSpeed =
+          computeLatencyCompensatedBrakeSpeed(distance, normalBrakeAccel, latencySec);
       double desiredSpeed =
           Math.min(
               AutoScoreCoralCommandConstants.MAX_LINEAR_SPEED_MPS,
-              Math.min(linearSpeed, brakeSpeed));
+              Math.min(Math.max(linearSpeed, stictionFloor), brakeSpeed));
       desiredVx = desiredSpeed * (toTarget.getX() / distance);
       desiredVy = desiredSpeed * (toTarget.getY() / distance);
     }
@@ -165,7 +178,7 @@ public final class CoralTargetController {
       double minClearance = AutoScoreCoralCommandConstants.MIN_WALL_CLEARANCE_METERS;
       double requiredNormalStopDist =
           (incomingSpeed * incomingSpeed) / (2.0 * normalBrakeAccel)
-              + incomingSpeed * LOOP_PERIOD_SEC
+              + incomingSpeed * latencySec
               + minClearance;
 
       if (frontClearance <= minClearance) {
@@ -182,7 +195,8 @@ public final class CoralTargetController {
         desiredLocalVx = Math.min(desiredLocalVx, 0.0);
       } else {
         double usableClearance = Math.max(0.0, frontClearance - minClearance);
-        double maxSafeApproachSpeed = Math.sqrt(2.0 * normalBrakeAccel * usableClearance);
+        double maxSafeApproachSpeed =
+            computeLatencyCompensatedBrakeSpeed(usableClearance, normalBrakeAccel, latencySec);
         desiredLocalVx = Math.min(desiredLocalVx, maxSafeApproachSpeed);
       }
     }
@@ -193,9 +207,8 @@ public final class CoralTargetController {
     if (emergencyNormalBraking && desiredLocalVx < prevLocal.getX()) {
       double maxBrakeDeltaV =
           AutoScoreCoralCommandConstants.EMERGENCY_BRAKE_ACCEL_MPS_SQ * LOOP_PERIOD_SEC;
-      // 紧急制动时法向允许以高减速度急刹停或退离，切向仍按常规加速度限幅保持平稳。
-      double baseLocalVx = Math.max(prevLocal.getX(), measuredLocalVx);
-      nextLocalVx = Math.max(desiredLocalVx, baseLocalVx - maxBrakeDeltaV);
+      // 紧急制动时必须从上一拍指令继续向下猛砍（绝不向更高的 measuredLocalVx 回拉），切向保持常规加速度限幅。
+      nextLocalVx = Math.max(desiredLocalVx, prevLocal.getX() - maxBrakeDeltaV);
       nextLocalVy =
           MathUtil.clamp(
               desiredLocalVy, prevLocal.getY() - maxNormalDeltaV, prevLocal.getY() + maxNormalDeltaV);
@@ -233,9 +246,23 @@ public final class CoralTargetController {
             : targetPose.getRotation().getRadians();
     double omegaFeedback =
         thetaController.calculate(currentPose.getRotation().getRadians(), desiredHeadingRad);
-    double rawOmega =
+    double rawOmega = thetaController.getSetpoint().velocity + omegaFeedback;
+    if (bypassPhase != BypassPhase.SIDE_CLEAR) {
+      double headingErrRad =
+          MathUtil.angleModulus(desiredHeadingRad - currentPose.getRotation().getRadians());
+      double rotStictionFloor =
+          computeRotationStictionFloorRadPerSec(Math.abs(Math.toDegrees(headingErrRad)))
+              * computeSpeedGate(
+                  measuredAbsOmega,
+                  AutoScoreCoralCommandConstants.STICTION_ASSIST_OMEGA_FULL_RAD_PER_SEC,
+                  AutoScoreCoralCommandConstants.STICTION_ASSIST_OMEGA_ZERO_RAD_PER_SEC);
+      if (rotStictionFloor > 0.0 && Math.abs(rawOmega) < rotStictionFloor) {
+        rawOmega = Math.copySign(rotStictionFloor, headingErrRad);
+      }
+    }
+    rawOmega =
         MathUtil.clamp(
-            thetaController.getSetpoint().velocity + omegaFeedback,
+            rawOmega,
             -AutoScoreCoralCommandConstants.MAX_ANGULAR_SPEED_RAD_PER_SEC,
             AutoScoreCoralCommandConstants.MAX_ANGULAR_SPEED_RAD_PER_SEC);
     if (blockCornerSwingIntoWall) {
@@ -326,6 +353,55 @@ public final class CoralTargetController {
   public static double computeNormalHalfExtentMeters(double angleErrorRad) {
     return AutoScoreCoralCommandConstants.ROBOT_HALF_SIZE_METERS
         * (Math.abs(Math.cos(angleErrorRad)) + Math.abs(Math.sin(angleErrorRad)));
+  }
+
+  /** 计算带执行滞后补偿的安全制动包络速度上限（满足 v*t + v^2/(2a) <= dist）。 */
+  public static double computeLatencyCompensatedBrakeSpeed(
+      double distanceMeters, double decelMpsSq, double latencySec) {
+    if (distanceMeters <= 0.0 || decelMpsSq <= 0.0) {
+      return 0.0;
+    }
+    double aT = decelMpsSq * Math.max(0.0, latencySec);
+    return Math.max(0.0, -aT + Math.sqrt(aT * aT + 2.0 * decelMpsSq * distanceMeters));
+  }
+
+  /** 根据实测速度计算静摩擦补偿使能权重（低速卡死时 1.0，带着惯性滑行时平滑淡出至 0.0）。 */
+  public static double computeSpeedGate(double measuredSpeed, double fullSpeed, double zeroSpeed) {
+    if (measuredSpeed <= fullSpeed) {
+      return 1.0;
+    }
+    if (measuredSpeed >= zeroSpeed) {
+      return 0.0;
+    }
+    return (zeroSpeed - measuredSpeed) / (zeroSpeed - fullSpeed);
+  }
+
+  /** 计算末端平移静摩擦补偿底速（米/秒）：在淡出区间线性衰减至 0，防止目标附近来回抖动。 */
+  public static double computeTranslationStictionFloorMps(double distanceMeters) {
+    double start = AutoScoreCoralCommandConstants.TRANSLATION_STICTION_FADE_START_METERS;
+    double end = AutoScoreCoralCommandConstants.TRANSLATION_STICTION_FADE_END_METERS;
+    if (distanceMeters <= start) {
+      return 0.0;
+    }
+    if (distanceMeters >= end) {
+      return AutoScoreCoralCommandConstants.MIN_TRANSLATION_SPEED_MPS;
+    }
+    double t = (distanceMeters - start) / (end - start);
+    return t * AutoScoreCoralCommandConstants.MIN_TRANSLATION_SPEED_MPS;
+  }
+
+  /** 计算末端小角误差静摩擦补偿角速度（弧度/秒）。 */
+  public static double computeRotationStictionFloorRadPerSec(double absAngleErrorDeg) {
+    double start = AutoScoreCoralCommandConstants.ROTATION_STICTION_FADE_START_DEG;
+    double end = AutoScoreCoralCommandConstants.ROTATION_STICTION_FADE_END_DEG;
+    if (absAngleErrorDeg <= start) {
+      return 0.0;
+    }
+    if (absAngleErrorDeg >= end) {
+      return AutoScoreCoralCommandConstants.MIN_ROTATION_SPEED_RAD_PER_SEC;
+    }
+    double t = (absAngleErrorDeg - start) / (end - start);
+    return t * AutoScoreCoralCommandConstants.MIN_ROTATION_SPEED_RAD_PER_SEC;
   }
 
   public boolean isWithinTolerance(Pose2d pose, double multiplier) {

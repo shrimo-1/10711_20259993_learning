@@ -83,7 +83,7 @@ class CoralTargetControllerTest {
     assertFalse(Vision.shouldAcceptMegaTag2Estimate(mt2ZeroPose, slow));
     assertFalse(Vision.shouldAcceptMegaTag2Estimate(null, slow));
 
-    // 静止 MT1 地图锚定：要求静止、低模糊度（<= 0.30）且连续 3 帧自洽
+    // 静止 MT1 地图锚定：要求静止、单 Tag 距 <= 1.80m、低模糊度（<= 0.20）且连续 3 帧自洽
     Vision vision = new Vision("limelight-test", false);
     assertFalse(vision.isPoseInitialized());
 
@@ -161,7 +161,7 @@ class CoralTargetControllerTest {
       assertFalse(vision.processSeedEstimate(enabledMt1, inFrontOfTag7, still, false, 4.02 + i * 0.05));
     }
 
-    // Disabled 下搬动木架/抱车换向（偏差超过 0.40m 或 12°）且连续 3 帧稳定 -> 自动重锚
+    // Disabled 下搬动木架/抱车换向（偏差超过 0.25m 或 5.0°）且连续 3 帧稳定 -> 自动重锚
     assertFalse(
         vision.processSeedEstimate(
             new PoseEstimate(movedRackPose, 5.00, 20.0, 1, 0.0, 1.2, 1.5, cleanTag, false),
@@ -664,20 +664,257 @@ class CoralTargetControllerTest {
         CommandSwerveDrivetrain.shouldApplyAllianceDefaultPerspective(
             Alliance.Red, Alliance.Blue, true, true, false));
 
-    // 7) CANrange 刷新失败当拍必须立即清除缓存阳性，不得误触发 HOLDING
+    // 7) CANrange 实测阈值回归与断连保护：
+    // 吸到 Coral（0.055m, sig=25000）触发；空载地面（0.15m, sig=18000）与收起反光（0.05m, sig=4000）不触发；
+    // 刷新失败当拍必须立即清除缓存阳性，不得误触发 HOLDING。
     SensorIOCANRangeConfig cfg =
         new SensorIOCANRangeConfig(60, "rio")
             .withMinDistance(0.01)
-            .withMaxDistance(0.035)
+            .withMaxDistance(0.085)
+            .withTriggerHysteresis(0.01)
             .withMinSignalStrength(10000);
     SensorIOInputs sensorInputs = new SensorIOInputs();
     Debouncer connDebouncer = new Debouncer(0.5, Debouncer.DebounceType.kFalling);
     Debouncer trigDebouncer = new Debouncer(0.0, Debouncer.DebounceType.kBoth);
-    SensorIOCANRange.applySample(sensorInputs, true, 0.02, 15000.0, true, cfg, connDebouncer, trigDebouncer);
+    SensorIOCANRange.applySample(
+        sensorInputs, true, 0.15, 18000.0, false, cfg, connDebouncer, trigDebouncer);
+    assertFalse(sensorInputs.isTriggered);
+    SensorIOCANRange.applySample(
+        sensorInputs, true, 0.05, 4000.0, false, cfg, connDebouncer, trigDebouncer);
+    assertFalse(sensorInputs.isTriggered);
+    SensorIOCANRange.applySample(
+        sensorInputs, true, 0.055, 25000.0, true, cfg, connDebouncer, trigDebouncer);
     assertTrue(sensorInputs.connected);
     assertTrue(sensorInputs.isTriggered);
-    SensorIOCANRange.applySample(sensorInputs, false, 0.02, 15000.0, true, cfg, connDebouncer, trigDebouncer);
+    SensorIOCANRange.applySample(
+        sensorInputs, false, 0.055, 25000.0, true, cfg, connDebouncer, trigDebouncer);
     assertFalse(sensorInputs.isTriggered);
     assertFalse(sensorInputs.isDetected);
+  }
+
+  @Test
+  void finalApproachStictionFloorOvercomesCarpetFrictionAndFadesCleanlyNearTarget() {
+    Pose2d target = new Pose2d(0.0, 0.0, Rotation2d.kZero);
+    CoralTargetController controller = new CoralTargetController();
+
+    // 1) 模拟实车 11-19-24 日志卡死场景：距离目标 0.06m、静止且地毯存在 0.17 m/s 静摩擦死区。
+    // 带克静摩擦底速补偿后必须能稳定推进并落入到位去抖圈。
+    Pose2d simPose = new Pose2d(-0.06, 0.04, Rotation2d.fromDegrees(-2.5));
+    controller.lockTarget(7, target, simPose, new ChassisSpeeds());
+
+    double dt = 0.02;
+    double maxSpeedSeen = 0.0;
+    boolean converged = false;
+    ChassisSpeeds measured = new ChassisSpeeds();
+    for (int i = 0; i < 140; i++) {
+      ChassisSpeeds cmd = controller.calculateFieldSpeeds(simPose, measured);
+      double speed = Math.hypot(cmd.vxMetersPerSecond, cmd.vyMetersPerSecond);
+      maxSpeedSeen = Math.max(maxSpeedSeen, speed);
+      // 模拟地毯静摩擦死区：合速度 < 0.17 m/s 时车体纹丝不动
+      double effectiveVx = speed >= 0.17 ? cmd.vxMetersPerSecond : 0.0;
+      double effectiveVy = speed >= 0.17 ? cmd.vyMetersPerSecond : 0.0;
+      double effectiveOmega =
+          Math.abs(cmd.omegaRadiansPerSecond) >= 0.15 ? cmd.omegaRadiansPerSecond : 0.0;
+      measured = new ChassisSpeeds(effectiveVx, effectiveVy, effectiveOmega);
+      simPose =
+          new Pose2d(
+              simPose.getX() + effectiveVx * dt,
+              simPose.getY() + effectiveVy * dt,
+              simPose.getRotation().plus(Rotation2d.fromRadians(effectiveOmega * dt)));
+      if (controller.updateAtTargetDebounce(simPose, i * dt)) {
+        converged = true;
+        break;
+      }
+    }
+    assertTrue(
+        maxSpeedSeen > 0.17,
+        "Expected stiction floor to break 0.17 m/s carpet deadzone, actual=" + maxSpeedSeen);
+    assertTrue(converged, "Robot stuck in carpet stiction deadzone should converge into tolerance");
+
+    // 2) 误差淡出区间与速度门控校验：低速卡死时 1.0，带着惯性滑行时淡出至 0.0
+    assertEquals(0.0, CoralTargetController.computeTranslationStictionFloorMps(0.020), 1e-9);
+    assertEquals(
+        AutoScoreCoralCommandConstants.MIN_TRANSLATION_SPEED_MPS,
+        CoralTargetController.computeTranslationStictionFloorMps(0.055),
+        1e-9);
+    assertEquals(0.0, CoralTargetController.computeRotationStictionFloorRadPerSec(1.2), 1e-9);
+    assertEquals(
+        AutoScoreCoralCommandConstants.MIN_ROTATION_SPEED_RAD_PER_SEC,
+        CoralTargetController.computeRotationStictionFloorRadPerSec(2.8),
+        1e-9);
+    assertEquals(1.0, CoralTargetController.computeSpeedGate(0.08, 0.12, 0.28), 1e-9);
+    assertEquals(0.5, CoralTargetController.computeSpeedGate(0.20, 0.12, 0.28), 1e-9);
+    assertEquals(0.0, CoralTargetController.computeSpeedGate(0.30, 0.12, 0.28), 1e-9);
+
+    CoralTargetController nearController = new CoralTargetController();
+    Pose2d veryClose = new Pose2d(-0.008, 0.0, Rotation2d.fromDegrees(-0.5));
+    nearController.lockTarget(7, target, veryClose, new ChassisSpeeds());
+    ChassisSpeeds nearSpeeds = nearController.calculateFieldSpeeds(veryClose, new ChassisSpeeds());
+    assertTrue(Math.hypot(nearSpeeds.vxMetersPerSecond, nearSpeeds.vyMetersPerSecond) < 0.03);
+    assertTrue(
+        Math.abs(nearSpeeds.omegaRadiansPerSecond)
+            < AutoScoreCoralCommandConstants.MIN_ROTATION_SPEED_RAD_PER_SEC * 0.6);
+  }
+
+  @Test
+  void longRangeHighSpeedApproachWithDriveLagNeverOvershootsIntoRack() {
+    // 复现实车 2.0m 远距高速冲刺：模拟 100ms 速度跟踪滞后 + 实车偏软刹车（1.4 m/s^2）+ 0.17 m/s 地毯静摩擦死区。
+    Pose2d target = new Pose2d(0.0, 0.0, Rotation2d.kZero);
+    Pose2d simPose = new Pose2d(-2.0, 0.12, Rotation2d.fromDegrees(-8.0));
+    CoralTargetController controller = new CoralTargetController();
+    controller.lockTarget(7, target, simPose, new ChassisSpeeds());
+
+    double dt = 0.02;
+    double tau = 0.10;
+    double maxRealDecel = 1.4;
+    double actualVx = 0.0;
+    double actualVy = 0.0;
+    double actualOmega = 0.0;
+    double maxXReached = simPose.getX();
+    boolean converged = false;
+
+    for (int i = 0; i < 300; i++) {
+      ChassisSpeeds measured = new ChassisSpeeds(actualVx, actualVy, actualOmega);
+      ChassisSpeeds cmd = controller.calculateFieldSpeeds(simPose, measured);
+
+      double targetVx = cmd.vxMetersPerSecond;
+      double targetVy = cmd.vyMetersPerSecond;
+      double cmdNorm = Math.hypot(targetVx, targetVy);
+      double actualNorm = Math.hypot(actualVx, actualVy);
+      if (actualNorm < 0.02 && cmdNorm < 0.17) {
+        targetVx = 0.0;
+        targetVy = 0.0;
+      }
+
+      // 一阶滞后跟踪，并对减速施加 1.4 m/s^2 软刹车物理上限
+      double nextVx = actualVx + (targetVx - actualVx) * (dt / tau);
+      double nextVy = actualVy + (targetVy - actualVy) * (dt / tau);
+      if (nextVx < actualVx && actualVx > 0.0) {
+        nextVx = Math.max(nextVx, actualVx - maxRealDecel * dt);
+      }
+      actualVx = nextVx;
+      actualVy = nextVy;
+      actualOmega = actualOmega + (cmd.omegaRadiansPerSecond - actualOmega) * (dt / tau);
+
+      simPose =
+          new Pose2d(
+              simPose.getX() + actualVx * dt,
+              simPose.getY() + actualVy * dt,
+              simPose.getRotation().plus(Rotation2d.fromRadians(actualOmega * dt)));
+      maxXReached = Math.max(maxXReached, simPose.getX());
+
+      double distToTag = AutoScoreCoralCommandConstants.FORWARD_OFFSET_METERS - simPose.getX();
+      assertTrue(
+          distToTag > AutoScoreCoralCommandConstants.ROBOT_HALF_SIZE_METERS + 0.03,
+          "Lagged high-speed approach overshot into rack at step "
+              + i
+              + ": x="
+              + simPose.getX()
+              + ", distToTag="
+              + distToTag);
+
+      if (controller.updateAtTargetDebounce(simPose, i * dt)) {
+        converged = true;
+        break;
+      }
+    }
+    assertTrue(maxXReached <= 0.03, "Overshoot past target too large: maxX=" + maxXReached);
+    assertTrue(converged, "Lagged high-speed approach should stop cleanly and converge");
+
+    // 回归校验：急刹时即使实测车速高于上一拍指令，下发指令也必须继续往下砍，绝不反向拉高
+    CoralTargetController brakeController = new CoralTargetController();
+    Pose2d nearWall = new Pose2d(-0.08, 0.0, Rotation2d.kZero);
+    brakeController.lockTarget(7, target, nearWall, new ChassisSpeeds(0.45, 0.0, 0.0));
+    ChassisSpeeds brakeCmd =
+        brakeController.calculateFieldSpeeds(nearWall, new ChassisSpeeds(1.20, 0.0, 0.0));
+    assertTrue(
+        brakeCmd.vxMetersPerSecond < 0.45,
+        "Emergency brake must reduce command below prevVx (0.45), actual="
+            + brakeCmd.vxMetersPerSecond);
+  }
+
+  @Test
+  void singleTagSeedRejectsFarDistanceTightensDisabledReseedAndHonorsManualCalibration() {
+    ReefTargetResolver.preload();
+    ChassisSpeeds still = new ChassisSpeeds(0.0, 0.0, 0.0);
+    RawFiducial[] lowAmbiguity = {new RawFiducial(7, 0.0, 0.0, 1.5, 1.2, 1.2, 0.10)};
+    RawFiducial[] midAmbiguity = {new RawFiducial(7, 0.0, 0.0, 1.5, 1.2, 1.2, 0.25)};
+    RawFiducial[] twoTags = {
+      new RawFiducial(7, 0.0, 0.0, 1.5, 2.5, 2.5, 0.10),
+      new RawFiducial(8, 0.0, 0.0, 1.5, 2.5, 2.5, 0.10)
+    };
+    Pose2d tag7Front = new Pose2d(14.5, 4.0, Rotation2d.k180deg);
+
+    // 1) 单 Tag 2.27m 远距即使模糊度很低也拒绝锚定；单 Tag 模糊度 0.25 (>0.20) 拒绝；多 Tag 2.5m 允许
+    PoseEstimate singleFar =
+        new PoseEstimate(tag7Front, 1.0, 20.0, 1, 0.0, 2.27, 0.5, lowAmbiguity, false);
+    PoseEstimate singleMidAmb =
+        new PoseEstimate(tag7Front, 1.0, 20.0, 1, 0.0, 1.20, 1.5, midAmbiguity, false);
+    PoseEstimate singleNearClean =
+        new PoseEstimate(tag7Front, 1.0, 20.0, 1, 0.0, 1.50, 1.2, lowAmbiguity, false);
+    PoseEstimate multiTagFar =
+        new PoseEstimate(tag7Front, 1.0, 20.0, 2, 0.5, 2.50, 1.0, twoTags, false);
+    assertFalse(Vision.shouldAcceptSeedEstimate(singleFar, still, 0.0));
+    assertFalse(Vision.shouldAcceptSeedEstimate(singleMidAmb, still, 0.0));
+    assertTrue(Vision.shouldAcceptSeedEstimate(singleNearClean, still, 0.0));
+    assertTrue(Vision.shouldAcceptSeedEstimate(multiTagFar, still, 0.0));
+
+    // 2) Disabled 下人工按 Back 校准航向后，本轮 Disabled 内即使 MT1 偏 7° 也不覆写；
+    // 经历一次 Enabled 后解除抑制，再次 Disabled 时 6° (>5°) 偏差可正常触发重锚。
+    Vision vision = new Vision("limelight-manual-cal", false);
+    vision.markManualHeadingCalibrated(2.0);
+    assertTrue(vision.isPoseInitialized());
+
+    Pose2d offBy7Deg = new Pose2d(14.5, 4.0, Rotation2d.fromDegrees(173.0));
+    for (int i = 0; i < 4; i++) {
+      assertFalse(
+          vision.processSeedEstimate(
+              new PoseEstimate(
+                  offBy7Deg, 3.0 + i * 0.05, 20.0, 1, 0.0, 1.2, 1.5, lowAmbiguity, false),
+              tag7Front,
+              still,
+              0.0,
+              true,
+              3.02 + i * 0.05));
+    }
+    assertTrue(vision.isPoseInitialized());
+    assertFalse(vision.isReseedPending());
+
+    // 切一次 Enabled 解除本轮手动校准抑制
+    assertFalse(
+        vision.processSeedEstimate(
+            new PoseEstimate(offBy7Deg, 4.0, 20.0, 1, 0.0, 1.2, 1.5, lowAmbiguity, false),
+            tag7Front,
+            still,
+            0.0,
+            false,
+            4.02));
+
+    // 再次回到 Disabled，6° (>5.0°) 偏差在 3 帧稳定后自动重锚
+    Pose2d offBy6Deg = new Pose2d(14.5, 4.0, Rotation2d.fromDegrees(174.0));
+    assertFalse(
+        vision.processSeedEstimate(
+            new PoseEstimate(offBy6Deg, 5.00, 20.0, 1, 0.0, 1.2, 1.5, lowAmbiguity, false),
+            tag7Front,
+            still,
+            0.0,
+            true,
+            5.02));
+    assertFalse(
+        vision.processSeedEstimate(
+            new PoseEstimate(offBy6Deg, 5.05, 20.0, 1, 0.0, 1.2, 1.5, lowAmbiguity, false),
+            tag7Front,
+            still,
+            0.0,
+            true,
+            5.07));
+    assertTrue(
+        vision.processSeedEstimate(
+            new PoseEstimate(offBy6Deg, 5.10, 20.0, 1, 0.0, 1.2, 1.5, lowAmbiguity, false),
+            tag7Front,
+            still,
+            0.0,
+            true,
+            5.12));
   }
 }

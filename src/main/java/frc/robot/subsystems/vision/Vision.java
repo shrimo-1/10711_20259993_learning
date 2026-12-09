@@ -5,6 +5,8 @@ import static edu.wpi.first.units.Units.RadiansPerSecond;
 import com.ctre.phoenix6.Utils;
 import edu.wpi.first.math.VecBuilder;
 import edu.wpi.first.math.geometry.Pose2d;
+import edu.wpi.first.math.geometry.Rotation2d;
+import edu.wpi.first.math.geometry.Translation2d;
 import edu.wpi.first.math.kinematics.ChassisSpeeds;
 import edu.wpi.first.wpilibj.Alert;
 import edu.wpi.first.wpilibj.Alert.AlertType;
@@ -44,6 +46,7 @@ public class Vision extends SubsystemBase {
 
   private boolean poseInitialized = false;
   private boolean reseedPending = false;
+  private boolean suppressAutoReseedInCurrentDisable = false;
   private double poseInitializedAtFpgaSec = Double.NEGATIVE_INFINITY;
   private double lastSeenSeedTimestampSec = -1.0;
   private double lastAcceptedSeedTimestampSec = Double.NaN;
@@ -109,8 +112,10 @@ public class Vision extends SubsystemBase {
     Logger.recordOutput("Vision/TV", tv);
 
     // 1) 仅在 Disabled 静止时执行 MegaTag1 首次锚定或搬架重锚；Enabled 周期一律拒绝 MT1 硬重置并清空窗口。
+    PoseEstimate mt1 = (disabled || tv) ? LimelightHelpers.getBotPoseEstimate_wpiBlue(name) : null;
+    recordMegaTag1Diagnostics(mt1, currentPose);
+
     if (disabled) {
-      PoseEstimate mt1 = LimelightHelpers.getBotPoseEstimate_wpiBlue(name);
       if (processSeedEstimate(mt1, currentPose, speeds, gyroYawRateRadPerSec, true, nowSec)) {
         drivetrain.resetPose(mt1.pose);
         drivetrain.clearCustomOperatorPerspective();
@@ -127,6 +132,7 @@ public class Vision extends SubsystemBase {
       Logger.recordOutput("Vision/PoseInitialized", isPoseInitialized());
       Logger.recordOutput("Vision/ReseedPending", reseedPending);
     } else {
+      suppressAutoReseedInCurrentDisable = false;
       resetSeedFilter();
     }
 
@@ -197,6 +203,11 @@ public class Vision extends SubsystemBase {
       boolean isDisabled,
       double nowFpgaSec) {
     if (!isDisabled) {
+      suppressAutoReseedInCurrentDisable = false;
+      resetSeedFilter();
+      return false;
+    }
+    if (suppressAutoReseedInCurrentDisable) {
       resetSeedFilter();
       return false;
     }
@@ -316,6 +327,10 @@ public class Vision extends SubsystemBase {
     if (!isStationaryForSeed(speeds, gyroYawRateRadPerSec) || !hasValidGeometry(estimate)) {
       return false;
     }
+    if (estimate.tagCount == 1
+        && estimate.avgTagDist > VisionConstants.SEED_MAX_SINGLE_TAG_DISTANCE_METERS) {
+      return false;
+    }
     double ambiguity = extractSingleTagAmbiguity(estimate);
     return Double.isFinite(ambiguity)
         && ambiguity <= VisionConstants.MAX_SEED_SINGLE_TAG_AMBIGUITY;
@@ -365,10 +380,66 @@ public class Vision extends SubsystemBase {
     return lastVisionUpdateFpgaSec;
   }
 
+  /**
+   * 仅在 Disabled 下使用：把物理摆正后的已知精确地图航向直接写入底盘与 Limelight，
+   * 绕过单 Tag MegaTag1 的 PnP 航向误差；随后 0.08s 由 MegaTag2 自动收敛 XY 位置。
+   * 在本次 Disabled 周期内抑制自动 MT1 重锚，防止单 Tag 噪声覆写刚校准好的航向。
+   */
+  public void calibrateHeading(
+      CommandSwerveDrivetrain drivetrain,
+      Rotation2d exactHeading,
+      Translation2d fallbackTranslation) {
+    if (!DriverStation.isDisabled() || drivetrain == null || exactHeading == null) {
+      return;
+    }
+
+    Translation2d initialTranslation = null;
+    if (enabled) {
+      PoseEstimate mt1 = LimelightHelpers.getBotPoseEstimate_wpiBlue(name);
+      if (hasValidGeometry(mt1)) {
+        initialTranslation = mt1.pose.getTranslation();
+      }
+    }
+    if (initialTranslation == null && poseInitialized) {
+      initialTranslation = drivetrain.getPose().getTranslation();
+    }
+    if (initialTranslation == null) {
+      initialTranslation =
+          fallbackTranslation != null
+              ? fallbackTranslation
+              : drivetrain.getPose().getTranslation();
+    }
+
+    Pose2d calibratedPose = new Pose2d(initialTranslation, exactHeading);
+    drivetrain.resetPose(calibratedPose);
+    drivetrain.clearCustomOperatorPerspective();
+
+    if (enabled) {
+      LimelightHelpers.SetRobotOrientation_NoFlush(
+          name, exactHeading.getDegrees(), 0.0, 0.0, 0.0, 0.0, 0.0);
+      LimelightHelpers.Flush();
+    }
+
+    markManualHeadingCalibrated(Timer.getFPGATimestamp());
+    Logger.recordOutput("Vision/SeedPose", calibratedPose);
+    Logger.recordOutput("Vision/PoseInitialized", isPoseInitialized());
+    Logger.recordOutput("Vision/ReseedPending", reseedPending);
+  }
+
+  /** 标记在当前 Disabled 周期已人工校准精确航向，本周期内抑制自动 MT1 覆盖直到下次 Enabled。 */
+  public void markManualHeadingCalibrated(double nowFpgaSec) {
+    poseInitialized = true;
+    reseedPending = false;
+    suppressAutoReseedInCurrentDisable = true;
+    poseInitializedAtFpgaSec = nowFpgaSec;
+    resetSeedFilter();
+  }
+
   /** 由自动阶段 PathPlanner/Choreo 已设置好初始场位姿时可直接标记已初始化。 */
   public void markPoseInitialized(double nowFpgaSec) {
     poseInitialized = true;
     reseedPending = false;
+    suppressAutoReseedInCurrentDisable = false;
     poseInitializedAtFpgaSec = nowFpgaSec;
     resetSeedFilter();
   }
@@ -377,8 +448,23 @@ public class Vision extends SubsystemBase {
   public void resetPoseInitialization() {
     poseInitialized = false;
     reseedPending = false;
+    suppressAutoReseedInCurrentDisable = false;
     poseInitializedAtFpgaSec = Double.NEGATIVE_INFINITY;
     resetSeedFilter();
+  }
+
+  private static void recordMegaTag1Diagnostics(PoseEstimate mt1, Pose2d currentPose) {
+    if (mt1 == null || mt1.pose == null || mt1.tagCount < 1) {
+      return;
+    }
+    double ambiguity = extractSingleTagAmbiguity(mt1);
+    Logger.recordOutput("Vision/MegaTag1Pose", mt1.pose);
+    Logger.recordOutput("Vision/MT1AvgTagDistMeters", mt1.avgTagDist);
+    Logger.recordOutput("Vision/MT1Ambiguity", Double.isFinite(ambiguity) ? ambiguity : -1.0);
+    if (currentPose != null) {
+      double yawDiffDeg = mt1.pose.getRotation().minus(currentPose.getRotation()).getDegrees();
+      Logger.recordOutput("Vision/MT1MinusOdomYawDeg", yawDiffDeg);
+    }
   }
 
   private void resetSeedFilter() {

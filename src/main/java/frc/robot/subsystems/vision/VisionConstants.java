@@ -17,11 +17,14 @@ public final class VisionConstants {
 
   public static final double SEED_MAX_ANGULAR_SPEED_RAD_PER_SEC = 0.25;
 
-  /** 超出该距离的 AprilTag 噪声过大，直接丢弃。 */
+  /** 超出该距离的 AprilTag 噪声过大，直接丢弃（用于 MegaTag2 融合与多 Tag 锚定）。 */
   public static final double MAX_VALID_DISTANCE_METERS = 4.0;
 
-  /** 静止初始化（MegaTag1）时的单 Tag 模糊度上限，严格拦截视角镜像翻转。 */
-  public static final double MAX_SEED_SINGLE_TAG_AMBIGUITY = 0.30;
+  /** 单 Tag 静止初始化（MegaTag1）最大允许距离（米），防止 2m+ 远距单 Tag PnP 航向漂移锁死整场朝向。 */
+  public static final double SEED_MAX_SINGLE_TAG_DISTANCE_METERS = 1.80;
+
+  /** 静止初始化（MegaTag1）时的单 Tag 模糊度上限，严格拦截视角镜像翻转与低置信度远距解算。 */
+  public static final double MAX_SEED_SINGLE_TAG_AMBIGUITY = 0.20;
 
   /** 静止初始化需连续收到相互自洽的 MegaTag1 帧数，避免单帧偶发跳变错误重设航向。 */
   public static final int SEED_REQUIRED_CONSISTENT_FRAMES = 3;
@@ -45,10 +48,10 @@ public final class VisionConstants {
 
   public static final double MT2_MAX_ODOMETRY_JUMP_METERS = 2.0;
 
-  /** Disabled 静止时，若视觉稳定位姿与当前底盘位姿相差超过该阈值（如练习室搬动木架或抱车换向），自动重锚。 */
-  public static final double DISABLED_RESEED_DISTANCE_METERS = 0.40;
+  /** Disabled 静止时，若视觉稳定位姿与当前底盘位姿相差超过该阈值（如搬架、抱车或初锚偏角），自动重锚。 */
+  public static final double DISABLED_RESEED_DISTANCE_METERS = 0.25;
 
-  public static final double DISABLED_RESEED_ANGLE_DEG = 12.0;
+  public static final double DISABLED_RESEED_ANGLE_DEG = 5.0;
 
   /** 2025 Reefscape AndyMark 合法场地坐标边界（留 0.5 m 容差，拦截异常飞点）。 */
   public static final double FIELD_MIN_X_METERS = -0.5;

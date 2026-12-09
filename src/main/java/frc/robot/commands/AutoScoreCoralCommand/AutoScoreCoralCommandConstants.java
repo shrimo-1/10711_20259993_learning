@@ -53,12 +53,29 @@ public final class AutoScoreCoralCommandConstants {
 
   // ---------- 底盘全局对准控制与 360° 防撞退距 ----------
 
-  // 场坐标二维向量制动包络比例增益 + 航向梯形 PID 增益
+  // 场坐标二维向量滞后补偿制动包络 + 静止态条件克静摩擦补偿 + 航向梯形 PID 增益
+  // 实车 driveGains kP=0.1, kS=0：
+  // 1) 高速减速存在约 0.10s 速度跟踪滞后且有效刹车加速度约 1.4~1.5 m/s^2，
+  //    故用保守规划减速度 1.15 m/s^2 + 0.10s 滞后补偿提前柔和减速，避免远距冲刺超调撞箱；
+  // 2) 仅当车体实测速度已陷入地毯静摩擦死区（<= 0.10~0.20 m/s）时才叠加 0.22 m/s 破静摩擦底速，
+  //    避免带着惯性滑入最后几厘米时被底速推过头。
   public static final double TRANSLATION_KP = 2.2;
+  public static final double APPROACH_BRAKE_DECEL_MPS_SQ = 1.15;
+  public static final double CONTROL_LATENCY_COMPENSATION_SEC = 0.10;
+  public static final double MIN_TRANSLATION_SPEED_MPS = 0.22;
+  public static final double TRANSLATION_STICTION_FADE_START_METERS = 0.020;
+  public static final double TRANSLATION_STICTION_FADE_END_METERS = 0.055;
+  public static final double STICTION_ASSIST_SPEED_FULL_MPS = 0.12;
+  public static final double STICTION_ASSIST_SPEED_ZERO_MPS = 0.28;
 
   public static final double ROTATION_KP = 3.5;
   public static final double ROTATION_KI = 0.0;
   public static final double ROTATION_KD = 0.10;
+  public static final double MIN_ROTATION_SPEED_RAD_PER_SEC = 0.22;
+  public static final double ROTATION_STICTION_FADE_START_DEG = 1.2;
+  public static final double ROTATION_STICTION_FADE_END_DEG = 2.8;
+  public static final double STICTION_ASSIST_OMEGA_FULL_RAD_PER_SEC = 0.10;
+  public static final double STICTION_ASSIST_OMEGA_ZERO_RAD_PER_SEC = 0.20;
 
   // 第一档 1/2 比赛速度对准上限
   public static final double MAX_LINEAR_SPEED_MPS = 1.5;
@@ -92,7 +109,7 @@ public final class AutoScoreCoralCommandConstants {
   public static final double BYPASS_FRONT_EXIT_X_METERS = -0.37;
 
   // 底盘到位判据、去抖与滞回
-  public static final double POSITION_TOLERANCE_METERS = 0.04;
+  public static final double POSITION_TOLERANCE_METERS = 0.045;
   public static final double ANGLE_TOLERANCE_DEGREES = 3.0;
   public static final double AT_TARGET_DEBOUNCE_SECS = 0.08;
 

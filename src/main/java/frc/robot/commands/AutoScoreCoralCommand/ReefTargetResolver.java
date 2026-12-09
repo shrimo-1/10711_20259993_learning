@@ -23,6 +23,11 @@ public final class ReefTargetResolver {
 
   private ReefTargetResolver() {}
 
+  /** 在机器人开机初始化时触发地图 JSON 静态反序列化，避免首次按 LT/RT 时阻塞主循环 4~5 秒。 */
+  public static void preload() {
+    FIELD_LAYOUT.getTags();
+  }
+
   /** 根据当前机器人全局位姿与选定支杆侧别，解析对应的目标 Reef Tag 及机器人停靠位姿。 */
   public static ResolvedTarget resolveTarget(
       Pose2d robotPose,

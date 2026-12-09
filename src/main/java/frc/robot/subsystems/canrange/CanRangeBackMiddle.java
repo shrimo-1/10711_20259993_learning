@@ -22,12 +22,13 @@ public class CanRangeBackMiddle extends SubsystemBase {
     this(
         switch (Constants.currentMode) {
           case REAL -> new SensorIOCANRange(
+              // 实测吸到 Coral 时 dist=0.047~0.058m、sig=23000~65535；空载对地面 dist>=0.147m、收起反光 sig<=4100。
               new SensorIOCANRangeConfig(CanRangeConstants.BACK_MIDDLE_ID, CanRangeConstants.CAN_BUS)
                   .withMinDistance(0.01)
-                  .withMaxDistance(0.035)
-                  .withTriggerHysteresis(0.005)
+                  .withMaxDistance(0.085)
+                  .withTriggerHysteresis(0.01)
                   .withMinSignalStrength(10000)
-                  .withProximityThreshold(0.035, 0.01)
+                  .withProximityThreshold(0.085, 0.01)
                   .withFov(0.0, 0.0, 15.0, 15.0),
               CanRangeConstants.DEBOUNCE_SECS);
           case SIM -> new SensorIOSim(() -> false, CanRangeConstants.DEBOUNCE_SECS);

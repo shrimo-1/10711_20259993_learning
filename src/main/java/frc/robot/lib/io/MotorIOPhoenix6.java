@@ -201,20 +201,28 @@ public class MotorIOPhoenix6 implements MotorIO {
   private final BaseStatusSignal[] masterRefreshSignals;
   private final BaseStatusSignal[] followerRefreshSignals;
 
-  private final VoltageOut voltageRequest = new VoltageOut(0.0);
-  private final VelocityVoltage velocityVoltageRequest = new VelocityVoltage(0.0);
+  /** 机构主控请求下行更新率（Hz）：匹配 50Hz 主循环，避免默认 100Hz 占用额外 CAN 2.0 下行带宽。 */
+  private static final double CONTROL_REQUEST_UPDATE_FREQ_HZ = 50.0;
+
+  private final VoltageOut voltageRequest =
+      new VoltageOut(0.0).withUpdateFreqHz(CONTROL_REQUEST_UPDATE_FREQ_HZ);
+  private final VelocityVoltage velocityVoltageRequest =
+      new VelocityVoltage(0.0).withUpdateFreqHz(CONTROL_REQUEST_UPDATE_FREQ_HZ);
   private final VelocityTorqueCurrentFOC velocityTorqueCurrentRequest =
-      new VelocityTorqueCurrentFOC(0.0);
-  private final PositionVoltage positionVoltageRequest = new PositionVoltage(0.0);
+      new VelocityTorqueCurrentFOC(0.0).withUpdateFreqHz(CONTROL_REQUEST_UPDATE_FREQ_HZ);
+  private final PositionVoltage positionVoltageRequest =
+      new PositionVoltage(0.0).withUpdateFreqHz(CONTROL_REQUEST_UPDATE_FREQ_HZ);
   private final PositionTorqueCurrentFOC positionTorqueCurrentRequest =
-      new PositionTorqueCurrentFOC(0.0);
-  private final MotionMagicVoltage motionMagicVoltageRequest = new MotionMagicVoltage(0.0);
+      new PositionTorqueCurrentFOC(0.0).withUpdateFreqHz(CONTROL_REQUEST_UPDATE_FREQ_HZ);
+  private final MotionMagicVoltage motionMagicVoltageRequest =
+      new MotionMagicVoltage(0.0).withUpdateFreqHz(CONTROL_REQUEST_UPDATE_FREQ_HZ);
   private final MotionMagicTorqueCurrentFOC motionMagicTorqueCurrentRequest =
-      new MotionMagicTorqueCurrentFOC(0.0);
+      new MotionMagicTorqueCurrentFOC(0.0).withUpdateFreqHz(CONTROL_REQUEST_UPDATE_FREQ_HZ);
   private final DynamicMotionMagicVoltage dynamicMotionMagicVoltageRequest =
-      new DynamicMotionMagicVoltage(0.0, 0.0, 0.0);
+      new DynamicMotionMagicVoltage(0.0, 0.0, 0.0).withUpdateFreqHz(CONTROL_REQUEST_UPDATE_FREQ_HZ);
   private final DynamicMotionMagicTorqueCurrentFOC dynamicMotionMagicTorqueCurrentRequest =
-      new DynamicMotionMagicTorqueCurrentFOC(0.0, 0.0, 0.0);
+      new DynamicMotionMagicTorqueCurrentFOC(0.0, 0.0, 0.0)
+          .withUpdateFreqHz(CONTROL_REQUEST_UPDATE_FREQ_HZ);
 
   private final StatusSignal<Angle> position;
   private final StatusSignal<AngularVelocity> velocity;

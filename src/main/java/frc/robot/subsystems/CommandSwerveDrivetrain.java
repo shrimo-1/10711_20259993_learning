@@ -167,6 +167,8 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
         super(drivetrainConstants, MapleSimSwerveDrivetrain.regulateModuleConstantsForSimulation(modules));
         if (Utils.isSimulation()) {
             startSimThread();
+        } else {
+            optimizeCanBusUtilization();
         }
         configureAutoBuilder();
     }
@@ -192,6 +194,8 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
                 MapleSimSwerveDrivetrain.regulateModuleConstantsForSimulation(modules));
         if (Utils.isSimulation()) {
             startSimThread();
+        } else {
+            optimizeCanBusUtilization();
         }
         configureAutoBuilder();
     }
@@ -225,8 +229,16 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
                 MapleSimSwerveDrivetrain.regulateModuleConstantsForSimulation(modules));
         if (Utils.isSimulation()) {
             startSimThread();
+        } else {
+            optimizeCanBusUtilization();
         }
         configureAutoBuilder();
+    }
+
+    private void optimizeCanBusUtilization() {
+        // 保活 Pigeon2 世界 Z 轴角速度供 Vision MegaTag2 过滤使用，并关闭 13 台底盘设备所有未用状态帧释放 CAN 2.0 带宽。
+        getPigeon2().getAngularVelocityZWorld().setUpdateFrequency(getOdometryFrequency());
+        optimizeBusUtilization(0.0);
     }
 
     private void configureAutoBuilder() {
