@@ -42,6 +42,8 @@ public class StowArmCommand extends Command {
 
   private State state = State.STOW_EXTENSION;
   private double stateEnteredTimeSec = 0.0;
+  private double retractHoldPivotDeg = Double.NaN;
+  private double retractHoldWristDeg = Double.NaN;
   private boolean stowExtensionTimedOut = false;
   private boolean extensionRetractAborted = false;
   private boolean stowArmTimedOut = false;
@@ -97,8 +99,9 @@ public class StowArmCommand extends Command {
       state = State.STOW_ARM;
       commandStowArmPose();
     } else {
+      captureRetractHoldAngles();
       state = State.STOW_EXTENSION;
-      extension.setMeters(ScoreCoralCommandConstants.STOW_EXTENSION_METERS);
+      commandRetractExtensionOnly();
     }
     logState();
   }
@@ -110,7 +113,11 @@ public class StowArmCommand extends Command {
 
     switch (state) {
       case STOW_EXTENSION -> {
-        extension.setMeters(ScoreCoralCommandConstants.STOW_EXTENSION_METERS);
+        if (pivot.checkStallTimeout(now)) {
+          abortOnPivotStall();
+          break;
+        }
+        commandRetractExtensionOnly();
         if (extension.isSafeToPivot()) {
           enterStowArm(now);
         } else if ((now - stateEnteredTimeSec) >= stowExtensionTimeoutSec) {
@@ -127,9 +134,7 @@ public class StowArmCommand extends Command {
 
       case STOW_ARM -> {
         if (pivot.checkStallTimeout(now)) {
-          pivotStallAborted = true;
-          pivot.stopForStall();
-          state = State.DONE;
+          abortOnPivotStall();
           break;
         }
         commandStowArmPose();
@@ -178,8 +183,42 @@ public class StowArmCommand extends Command {
   private void enterStowArm(double now) {
     stateEnteredTimeSec = now;
     pivot.resetStallTimer();
+    retractHoldPivotDeg = Double.NaN;
+    retractHoldWristDeg = Double.NaN;
     state = State.STOW_ARM;
     commandStowArmPose();
+  }
+
+  private void abortOnPivotStall() {
+    stopRollers();
+    pivotStallAborted = true;
+    pivot.stopForStall();
+    extension.stop();
+    wrist.stop();
+    state = State.DONE;
+  }
+
+  private void captureRetractHoldAngles() {
+    retractHoldPivotDeg = pivot.isConnected() ? pivot.getAngleDegrees() : Double.NaN;
+    retractHoldWristDeg = wrist.isConnected() ? wrist.getAngleDegrees() : Double.NaN;
+  }
+
+  private void commandRetractExtensionOnly() {
+    if (extension.hasValidPositionFeedback()) {
+      extension.retract();
+    } else {
+      extension.stop();
+    }
+    if (!Double.isNaN(retractHoldPivotDeg) && pivot.isConnected()) {
+      pivot.setAngle(retractHoldPivotDeg);
+    } else {
+      pivot.stop();
+    }
+    if (!Double.isNaN(retractHoldWristDeg) && wrist.isConnected()) {
+      wrist.setAngle(retractHoldWristDeg);
+    } else {
+      wrist.stop();
+    }
   }
 
   private void commandStowArmPose() {

@@ -127,7 +127,9 @@ class ScoreCoralCommandTest {
 
     // 模拟从正常待机位（Pivot = 60°）展开到 L4
     pivotIo.positionRot = ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0;
+    extension.periodic();
     pivot.periodic();
+    wrist.periodic();
 
     cmd.initialize();
     assertEquals(State.AIM, cmd.getState());
@@ -160,17 +162,15 @@ class ScoreCoralCommandTest {
     assertEquals(IntakeConstants.EJECT_FORWARD_VOLTS, leftIo.lastVolts, 1e-6);
     assertEquals(IntakeConstants.EJECT_FORWARD_VOLTS, rightIo.lastVolts, 1e-6);
 
-    // 松开 RB -> 当帧立刻停滚轮并切 STOW_EXTENSION（此时仍在 0.95m，不转 Pivot/Wrist）
+    // 松开 RB -> 当帧立刻停滚轮并切 STOW_EXTENSION（此时仍在 0.95m，锁存当前 L4 姿态 75°/90°，不提前转往 STOW）
     ejectPressed.set(false);
-    pivotIo.positionSetCalls = 0;
-    wristIo.positionSetCalls = 0;
     cmd.execute();
     assertEquals(State.STOW_EXTENSION, cmd.getState());
     assertTrue(leftIo.stopped);
     assertTrue(rightIo.stopped);
     assertEquals(0.0, extensionIo.lastPositionSetpointRot, 1e-6);
-    assertEquals(0, pivotIo.positionSetCalls);
-    assertEquals(0, wristIo.positionSetCalls);
+    assertEquals(CoralLevel.L4.pivotDegrees / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
+    assertEquals(CoralLevel.L4.wristDegrees / 360.0, wristIo.lastPositionSetpointRot, 1e-6);
 
     // 缩回安全阈值 -> 进入 STOW_ARM，全部回到 STOW -> DONE
     extensionIo.positionRot = 0.04 * ExtensionConstants.ROTATIONS_PER_METER;
@@ -224,7 +224,9 @@ class ScoreCoralCommandTest {
 
     // 模拟从正常待机位（Pivot = 60°）展开到 L3
     pivotIo.positionRot = ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0;
+    extension.periodic();
     pivot.periodic();
+    wrist.periodic();
 
     cmd.initialize();
     ejectPressed.set(true);
@@ -354,9 +356,10 @@ class ScoreCoralCommandTest {
     // 4) 验证低位（Pivot < 20°）取消进入 STOW_ARM 时不会抢先发 Wrist 30° 顶地
     extensionIo.positionRot = 0.0;
     pivotIo.positionRot = 5.0 / 360.0;
+    wristIo.positionRot = IntakeInCommandConstants.INTAKE_WRIST_DEGREES / 360.0;
     extension.periodic();
     pivot.periodic();
-    wristIo.positionSetCalls = 0;
+    wrist.periodic();
 
     ScoreCoralCommand lowCancelCmd =
         new ScoreCoralCommand(
@@ -383,7 +386,10 @@ class ScoreCoralCommandTest {
     lowCancelCmd.execute();
     assertEquals(State.STOW_ARM, lowCancelCmd.getState());
     assertEquals(ScoreCoralCommandConstants.STOW_PIVOT_DEGREES / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
-    assertEquals(0, wristIo.positionSetCalls);
+    assertEquals(
+        IntakeInCommandConstants.INTAKE_WRIST_DEGREES / 360.0,
+        wristIo.lastPositionSetpointRot,
+        1e-6);
 
     // Pivot 抬过 20° 后才下发 STOW_WRIST_DEGREES
     pivotIo.positionRot = 25.0 / 360.0;
@@ -632,6 +638,9 @@ class ScoreCoralCommandTest {
             sensor);
 
     sensorIo.triggered = false;
+    extension.periodic();
+    pivot.periodic();
+    wrist.periodic();
     sensor.periodic();
     intakeCmd.initialize();
     assertEquals(IntakeInCommand.State.INTAKING, intakeCmd.getState());
@@ -1019,9 +1028,9 @@ class ScoreCoralCommandTest {
     assertTrue(stallScore.isPivotStallAborted());
     assertTrue(pivotIo.stopped);
 
-    // 3) STOW_EXTENSION 真实伸出 0.80m 超时 -> 停止伸缩臂直接 DONE，绝不带长臂转 Pivot
+    // 3) STOW_EXTENSION 真实伸出 0.80m 超时 -> 停止伸缩臂直接 DONE，绝不带长臂切向 STOW 60°
     pivotIo.statorCurrentAmps = 0.0;
-    pivotIo.positionRot = 60.0 / 360.0;
+    pivotIo.positionRot = CoralLevel.L4.pivotDegrees / 360.0;
     extensionIo.positionRot = 0.80 * ExtensionConstants.ROTATIONS_PER_METER;
     pivot.periodic();
     extension.periodic();
@@ -1044,7 +1053,6 @@ class ScoreCoralCommandTest {
             right);
     extJam.initialize();
     cancel.set(true);
-    pivotIo.positionSetCalls = 0;
     simTime[0] += 0.02;
     extJam.execute();
     assertEquals(State.STOW_EXTENSION, extJam.getState());
@@ -1054,7 +1062,7 @@ class ScoreCoralCommandTest {
     assertEquals(State.DONE, extJam.getState());
     assertTrue(extJam.isExtensionRetractAborted());
     assertTrue(extensionIo.stopped);
-    assertEquals(0, pivotIo.positionSetCalls);
+    assertEquals(CoralLevel.L4.pivotDegrees / 360.0, pivotIo.lastPositionSetpointRot, 1e-6);
 
     // 4) 自动模式在 Wrist 稳态下垂 13° 时仍可顺利 AIM -> READY -> EJECT，且 EJECT 超时当帧不多发吐球脉冲，
     // 收回态 Wrist 下垂到 15° 也能直接到位退出

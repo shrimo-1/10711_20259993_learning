@@ -53,6 +53,8 @@ public class IntakeInCommand extends Command {
 
   private double retractForIntakeEnteredTimeSec = Double.NaN;
   private double retractEnteredTimeSec = Double.NaN;
+  private double retractHoldPivotDeg = Double.NaN;
+  private double retractHoldWristDeg = Double.NaN;
   private boolean extensionRetractAborted = false;
   private boolean retractTimedOut = false;
   private boolean pivotStallAborted = false;
@@ -173,7 +175,9 @@ public class IntakeInCommand extends Command {
     pivot.resetStallTimer();
     if (!extension.isSafeToPivot()) {
       retractForIntakeEnteredTimeSec = now;
+      captureRetractHoldAngles();
       state = State.RETRACT_FOR_INTAKE;
+      commandRetractExtensionOnly();
     } else if (backMiddleSensor.hasGamePiece()) {
       state = State.HOLDING;
     } else {
@@ -190,7 +194,11 @@ public class IntakeInCommand extends Command {
     switch (state) {
       case RETRACT_FOR_INTAKE -> {
         stopAllRollers();
-        extension.retract();
+        if (pivot.checkStallTimeout(now)) {
+          abortOnPivotStall();
+          break;
+        }
+        commandRetractExtensionOnly();
         if (extension.isSafeToPivot()) {
           if (!intakeHeld) {
             enterRetracting(now);
@@ -327,7 +335,32 @@ public class IntakeInCommand extends Command {
     stopAllRollers();
     pivotStallAborted = true;
     pivot.stopForStall();
+    extension.stop();
+    wrist.stop();
     state = State.DONE;
+  }
+
+  private void captureRetractHoldAngles() {
+    retractHoldPivotDeg = pivot.isConnected() ? pivot.getAngleDegrees() : Double.NaN;
+    retractHoldWristDeg = wrist.isConnected() ? wrist.getAngleDegrees() : Double.NaN;
+  }
+
+  private void commandRetractExtensionOnly() {
+    if (extension.hasValidPositionFeedback()) {
+      extension.retract();
+    } else {
+      extension.stop();
+    }
+    if (!Double.isNaN(retractHoldPivotDeg) && pivot.isConnected()) {
+      pivot.setAngle(retractHoldPivotDeg);
+    } else {
+      pivot.stop();
+    }
+    if (!Double.isNaN(retractHoldWristDeg) && wrist.isConnected()) {
+      wrist.setAngle(retractHoldWristDeg);
+    } else {
+      wrist.stop();
+    }
   }
 
   /** 安全抬臂输出：低位 Brake 防伸缩臂顶出、停全滚轮、抬起 Pivot，仅在 Pivot 离地后才收回 Wrist。 */

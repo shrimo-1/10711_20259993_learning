@@ -21,7 +21,7 @@
 - `subsystems/vision/`、`commands/AlignToCoralCommand/`、`commands/AutoScoreCoralCommand/` 与 `commands/StowArmCommand/`：
   - `Vision` + `VisionConstants`：负责 Limelight 心跳断连门控（断连自动清空旧观测）、基于 `rawfiducials`（不依赖 `.fmap`）的单 Tag 模糊度门控、`targetpose_robotspace` 轴向解析与场坐标投影，并提供 `ENABLE_MEGATAG1_ODOMETRY_FUSION` 开关（练习室自由摆木箱默认 `false` 避免与陀螺仪坐标系打架；正式赛场对齐 `.fmap` 后改 `true` 即可启用 `DISTANCE_TO_XY_STD_DEV` 距离置信度查表融合）。
   - `CoralTargetController` + `AlignToCoralCommand`：共享的视觉目标锁定与底盘对准控制器（历史位姿采样、偏角未摆正前平滑外退预对准防斜撞、近距 `0.35 m` 与 `HOLDING` 锁轮期冻结视觉刷新、有符号二维向量梯形制动包络 + 二维加速度限幅控制）。
-  - `AutoScoreCoralCommand` + `AutoScoreCoralCommandConstants`：单 Command 全自动放序列状态机 `RETRACT_BEFORE_APPROACH -> WAIT_FOR_TAG -> APPROACHING -> EJECTING -> STOW_EXTENSION -> STOW_ARM -> DONE`，支持 `L2 / L3` 档位与 `LT` 左支杆 / `RT` 右支杆并行对准、滞回伸臂、自动吐球（含实用容差与带 `Wrist` 安全上限的稳定兜底）、收回途中重触发与边撤边收。
+  - `AutoScoreCoralCommand` + `AutoScoreCoralCommandConstants`：单 Command 全自动放序列状态机 `RETRACT_BEFORE_APPROACH -> WAIT_FOR_TAG -> APPROACHING -> EJECTING -> STOW_EXTENSION -> STOW_ARM -> DONE`，支持 `L2 / L3` 档位与 `LT` 左支杆 / `RT` 右支杆并行对准、滞回伸臂、自动吐球（含实用容差、`0.8 s` 带 `Wrist` 上限的稳定兜底与 `2.5 s` 锁轮等待独立超时退收）、`0.35 m` 冻结区前丢 Tag 自动退手控收臂、缩臂期间主动接管锁存 `Pivot`/`Wrist` 防追旧目标、`Extension` 反馈失联禁转 `Pivot`、堵转三轴同步停机、收回途中重触发与边撤边收。
   - `StowArmCommand`：安全收臂状态机（先停全组滚轮含 `IntakeHorizontal` 并缩 `Extension`，低位带滞回 Brake 锁刹防 `kG` 顶出，抬 `Pivot >= 20°` 离地后收 `Wrist`；真实伸出超时禁转 `Pivot`、全部抬臂/收臂命令共享 `Pivot` 堵转 `0.6 s` 自动停机保护与超时未到位停机保护），供 `Robot.teleopInit()` 安全归位使用。
 
 ## 手柄按键（Xbox Controller 0）

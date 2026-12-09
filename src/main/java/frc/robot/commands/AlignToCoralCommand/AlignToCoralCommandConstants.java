@@ -50,6 +50,12 @@ public final class AlignToCoralCommandConstants {
   /** 视觉观测有效时间窗口（秒），超过即视为旧帧不再更新目标点，改由融合里程计走完最后一段。 */
   public static final double MAX_OBSERVATION_AGE_SECS = 0.25;
 
+  /**
+   * 尚未进入近距离冻结区（> 0.35m）时允许锁定 Tag 连续失联的最长容忍时长（秒）。
+   * 超过后认为远处已丢 Tag，全自动接近应立即退出、交还手控并安全收臂，禁止盲冲出料。
+   */
+  public static final double LOCKED_TAG_LOSS_TIMEOUT_SEC = 0.50;
+
   /** 持续可见 Tag 时目标位姿指数平滑系数（0~1），兼顾越近越准与抗单帧 PnP 抖动。 */
   public static final double TARGET_SMOOTHING_ALPHA = 0.25;
 

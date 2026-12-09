@@ -65,6 +65,12 @@ public final class AutoScoreCoralCommandConstants {
   public static final double ARM_SETTLE_FALLBACK_TIMEOUT_SEC =
       ScoreCoralCommandConstants.AUTO_SETTLE_FALLBACK_TIMEOUT_SEC;
 
+  /**
+   * 底盘锁轮后等待机械臂到位/吐球的最长独立超时（秒）。
+   * 若因 Wrist 卡死（如停在 122° 被安全上限拦截）等原因超时仍未就绪，立即禁止出料、交还手控并安全收臂。
+   */
+  public static final double ALIGNED_ARM_READY_TIMEOUT_SEC = 2.5;
+
   /** 全自动到位并锁轮后的自动吐球时长（秒，与 ScoreCoralCommandConstants 保持同源统一）。 */
   public static final double AUTO_EJECT_DURATION_SEC =
       ScoreCoralCommandConstants.AUTO_EJECT_DURATION_SEC;

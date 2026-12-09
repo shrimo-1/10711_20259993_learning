@@ -64,6 +64,8 @@ public class ScoreCoralCommand extends Command {
   // ---------- 阶段计时与运行期状态 ----------
 
   private double stateEnteredTimeSec = 0.0;
+  private double retractHoldPivotDeg = Double.NaN;
+  private double retractHoldWristDeg = Double.NaN;
   private boolean lastRetriggerPressed = false;
   private boolean stowExtensionTimedOut = false;
   private boolean extensionRetractAborted = false;
@@ -244,11 +246,17 @@ public class ScoreCoralCommand extends Command {
           enterStowExtension(now);
           break;
         }
-        extension.retract();
+        if (pivot.checkStallTimeout(now)) {
+          abortOnPivotStall();
+          break;
+        }
+        commandRetractExtensionOnly();
         if (extension.isSafeToPivot()) {
           stateEnteredTimeSec = now;
           pivot.resetStallTimer();
-          state = State.AIM;
+          boolean targetExtendsArm =
+              targetLevel.extensionMeters > ExtensionConstants.SAFE_RETRACTED_THRESHOLD_METERS;
+          state = (targetExtendsArm && !isPivotSafeToExtend()) ? State.PIVOT_BEFORE_EXTEND : State.AIM;
         } else if ((now - stateEnteredTimeSec)
             >= ScoreCoralCommandConstants.RETRACT_FOR_PIVOT_TIMEOUT_SEC) {
           retractForPivotTimedOut = true;
@@ -356,7 +364,11 @@ public class ScoreCoralCommand extends Command {
           enterStartState(now);
           break;
         }
-        extension.setMeters(ScoreCoralCommandConstants.STOW_EXTENSION_METERS);
+        if (pivot.checkStallTimeout(now)) {
+          abortOnPivotStall();
+          break;
+        }
+        commandRetractExtensionOnly();
         if (extension.isSafeToPivot()) {
           enterStowArm(now);
         } else if ((now - stateEnteredTimeSec) >= stowExtensionTimeoutSec) {
@@ -430,9 +442,11 @@ public class ScoreCoralCommand extends Command {
 
   // ---------- 状态切换与机构联动护栏 ----------
 
-  /** 根据当前伸缩长度与 Pivot 角度选择安全的起始状态，避免伸臂态翻转或贴地/后仰态直接伸臂。 */
+  /** 根据当前伸缩长度、反馈有效性与 Pivot 角度选择安全的起始状态，避免伸臂态翻转或反馈失联时转臂。 */
   private void enterStartState(double now) {
     stateEnteredTimeSec = now;
+    retractHoldPivotDeg = Double.NaN;
+    retractHoldWristDeg = Double.NaN;
     stowExtensionTimedOut = false;
     extensionRetractAborted = false;
     stowArmTimedOut = false;
@@ -442,8 +456,11 @@ public class ScoreCoralCommand extends Command {
     pivot.resetStallTimer();
     boolean targetExtendsArm =
         targetLevel.extensionMeters > ExtensionConstants.SAFE_RETRACTED_THRESHOLD_METERS;
-    if (targetLevel.retractExtensionBeforePivot && !extension.isSafeToPivot()) {
+    if (!extension.hasValidPositionFeedback()
+        || (targetLevel.retractExtensionBeforePivot && !extension.isSafeToPivot())) {
+      captureRetractHoldAngles();
       state = State.RETRACT_FOR_PIVOT;
+      commandRetractExtensionOnly();
     } else if (targetExtendsArm && !isPivotSafeToExtend()) {
       state = State.PIVOT_BEFORE_EXTEND;
     } else {
@@ -469,13 +486,17 @@ public class ScoreCoralCommand extends Command {
     stowExtensionTimedOut = false;
     extensionRetractAborted = false;
     stateEnteredTimeSec = now;
-    extension.setMeters(ScoreCoralCommandConstants.STOW_EXTENSION_METERS);
+    pivot.resetStallTimer();
+    captureRetractHoldAngles();
+    commandRetractExtensionOnly();
     state = State.STOW_EXTENSION;
   }
 
   private void enterStowArm(double now) {
     stateEnteredTimeSec = now;
     pivot.resetStallTimer();
+    retractHoldPivotDeg = Double.NaN;
+    retractHoldWristDeg = Double.NaN;
     commandStowArmPose();
     state = State.STOW_ARM;
   }
@@ -483,8 +504,34 @@ public class ScoreCoralCommand extends Command {
   private void abortOnPivotStall() {
     stopRollers();
     pivotStallAborted = true;
+    // 故障退出时三轴同步切入 Brake 停机，彻底撤销 Extension 伸出与 Wrist 闭环目标。
     pivot.stopForStall();
+    extension.stop();
+    wrist.stop();
     state = State.DONE;
+  }
+
+  private void captureRetractHoldAngles() {
+    retractHoldPivotDeg = pivot.isConnected() ? pivot.getAngleDegrees() : Double.NaN;
+    retractHoldWristDeg = wrist.isConnected() ? wrist.getAngleDegrees() : Double.NaN;
+  }
+
+  private void commandRetractExtensionOnly() {
+    if (extension.hasValidPositionFeedback()) {
+      extension.retract();
+    } else {
+      extension.stop();
+    }
+    if (!Double.isNaN(retractHoldPivotDeg) && pivot.isConnected()) {
+      pivot.setAngle(retractHoldPivotDeg);
+    } else {
+      pivot.stop();
+    }
+    if (!Double.isNaN(retractHoldWristDeg) && wrist.isConnected()) {
+      wrist.setAngle(retractHoldWristDeg);
+    } else {
+      wrist.stop();
+    }
   }
 
   /** 驱动收回姿态：低位防伸缩臂顶出，Pivot 抬过离地安全角后再收 Wrist，防止手腕抢先回翻顶地。 */

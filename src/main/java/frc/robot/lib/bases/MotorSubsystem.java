@@ -43,6 +43,14 @@ public class MotorSubsystem extends SubsystemBase {
     followerDisconnectedAlert.set(!inputs.allFollowersConnected);
   }
 
+  public boolean isConnected() {
+    return inputs.connected;
+  }
+
+  public boolean areAllFollowersConnected() {
+    return inputs.allFollowersConnected;
+  }
+
   public double getPositionRot() {
     return inputs.positionRad / (2.0 * Math.PI);
   }

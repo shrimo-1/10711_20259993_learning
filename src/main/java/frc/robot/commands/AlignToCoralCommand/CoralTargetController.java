@@ -39,9 +39,11 @@ public final class CoralTargetController {
               AlignToCoralCommandConstants.MAX_ANGULAR_ACCEL_RAD_PER_SEC_SQ));
 
   private boolean targetLocked = false;
+  private boolean targetFrozenNearGoal = false;
   private int lockedTagId = -1;
   private Pose2d targetPose = Pose2d.kZero;
   private double lastConsumedObservationTime = -1.0;
+  private double lastLockedTagSeenTimeSec = Double.NaN;
   private double atTargetSinceSec = Double.NaN;
   private double prevVxField = 0.0;
   private double prevVyField = 0.0;
@@ -56,9 +58,11 @@ public final class CoralTargetController {
   /** 命令启动时重置锁定状态、去抖计时与控制器初态。 */
   public void resetSession(Pose2d currentPose, ChassisSpeeds fieldSpeeds) {
     targetLocked = false;
+    targetFrozenNearGoal = false;
     lockedTagId = -1;
     targetPose = Pose2d.kZero;
     lastConsumedObservationTime = -1.0;
+    lastLockedTagSeenTimeSec = Double.NaN;
     atTargetSinceSec = Double.NaN;
     blockReason = "WAIT_FOR_TAG";
     resetMotionControllers(currentPose, fieldSpeeds);
@@ -115,21 +119,53 @@ public final class CoralTargetController {
       targetLocked = true;
       lockedTagId = obs.tagId();
       targetPose = measuredTarget;
+      lastLockedTagSeenTimeSec = obs.timestampSeconds();
+      targetFrozenNearGoal =
+          getPositionErrorMeters(currentRobotPose)
+              <= AlignToCoralCommandConstants.TARGET_FREEZE_DISTANCE_METERS;
       atTargetSinceSec = Double.NaN;
       resetMotionControllers(currentRobotPose, currentFieldSpeeds);
       return true;
     }
 
     if (obs.tagId() == lockedTagId) {
+      lastLockedTagSeenTimeSec = obs.timestampSeconds();
       // 已贴近最终停靠点时冻结目标点更新，避免边缘视角噪声反复打断去抖计时。
       if (getPositionErrorMeters(currentRobotPose)
-          > AlignToCoralCommandConstants.TARGET_FREEZE_DISTANCE_METERS) {
+          <= AlignToCoralCommandConstants.TARGET_FREEZE_DISTANCE_METERS) {
+        targetFrozenNearGoal = true;
+      } else if (!targetFrozenNearGoal) {
         targetPose =
             blendPose(
                 targetPose, measuredTarget, AlignToCoralCommandConstants.TARGET_SMOOTHING_ALPHA);
       }
     }
     return false;
+  }
+
+  /**
+   * 判断尚未进入近距离冻结区（<= 0.35m）前，已锁定 Tag 的有效视觉观测是否已过期丢失。
+   * 一旦进入近距离冻结区，后续允许仅靠融合里程计走完最后一段，不再触发远处丢 Tag 中止。
+   */
+  public boolean isLockedTagLostBeforeFreeze(Pose2d currentPose, double nowSec) {
+    if (!targetLocked) {
+      return false;
+    }
+    if (getPositionErrorMeters(currentPose)
+        <= AlignToCoralCommandConstants.TARGET_FREEZE_DISTANCE_METERS) {
+      targetFrozenNearGoal = true;
+    }
+    if (targetFrozenNearGoal) {
+      return false;
+    }
+    boolean lost =
+        Double.isNaN(lastLockedTagSeenTimeSec)
+            || (nowSec - lastLockedTagSeenTimeSec)
+                > AlignToCoralCommandConstants.LOCKED_TAG_LOSS_TIMEOUT_SEC;
+    if (lost) {
+      blockReason = "TAG_LOST";
+    }
+    return lost;
   }
 
   /** 用当前机器人位姿与场坐标实际速度初始化二维平移速度记忆与航向梯形控制器，消除行进切入顿挫。 */

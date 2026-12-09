@@ -91,9 +91,15 @@ public class AutoScoreCoralCommand extends Command {
   private double stateEnteredTimeSec = 0.0;
   private boolean lastTriggerHeld = false;
   private boolean driveAligned = false;
+  private double driveAlignedSinceSec = Double.NaN;
   private double armReadySettleSinceSec = Double.NaN;
+  private double retractHoldPivotDeg = Double.NaN;
+  private double retractHoldWristDeg = Double.NaN;
   private boolean extendLatched = false;
   private boolean armReadyByFallback = false;
+  private boolean tagLostAborted = false;
+  private boolean armReadyTimedOut = false;
+  private String armReadyTimeoutReason = "NONE";
   private boolean stowExtensionTimedOut = false;
   private boolean extensionRetractAborted = false;
   private boolean stowArmTimedOut = false;
@@ -245,7 +251,11 @@ public class AutoScoreCoralCommand extends Command {
           enterStowExtension(now);
           break;
         }
-        extension.retract();
+        if (pivot.checkStallTimeout(now)) {
+          abortOnPivotStall();
+          break;
+        }
+        commandRetractExtensionOnly();
         armStage = "RETRACT_BEFORE_APPROACH";
         if (extension.isSafeToPivot()) {
           state = State.WAIT_FOR_TAG;
@@ -274,15 +284,13 @@ public class AutoScoreCoralCommand extends Command {
           break;
         }
         if (!extension.isSafeToPivot()) {
-          state = State.RETRACT_BEFORE_APPROACH;
-          stateEnteredTimeSec = now;
-          armStage = "RETRACT_BEFORE_APPROACH";
-          extension.retract();
+          enterRetractBeforeApproach(now);
           break;
         }
         if (targetController.updateTarget(
             observationSupplier.get(), now, pose, fieldSpeeds, poseAtTimestampSampler)) {
           driveAligned = false;
+          driveAlignedSinceSec = Double.NaN;
           armReadySettleSinceSec = Double.NaN;
           extendLatched = false;
           armReadyByFallback = false;
@@ -299,10 +307,22 @@ public class AutoScoreCoralCommand extends Command {
           break;
         }
         stopRollers();
+        if (!extension.hasValidPositionFeedback()) {
+          abortOnExtensionFeedbackLoss();
+          break;
+        }
+
         // 已锁轮到位后冻结目标点更新，避免近距离视觉噪声把车重新踢出对准容差。
         if (!driveAligned) {
           targetController.updateTarget(
               observationSupplier.get(), now, pose, fieldSpeeds, poseAtTimestampSampler);
+          // 尚未进入 0.35m 近距冻结区前若锁定 Tag 有效观测过期丢失，立即退回手控并安全收臂，禁止盲冲出料。
+          if (targetController.isLockedTagLostBeforeFreeze(pose, now)) {
+            tagLostAborted = true;
+            manualDriveAction.run();
+            enterStowExtension(now);
+            break;
+          }
         }
 
         // 1) 机械臂并行预抬/伸臂前先检查 Pivot 是否持续堵转，防止卡点顶满 180A
@@ -316,6 +336,7 @@ public class AutoScoreCoralCommand extends Command {
           if (!targetController.isWithinTolerance(
               pose, AlignToCoralCommandConstants.REENGAGE_TOLERANCE_MULTIPLIER)) {
             driveAligned = false;
+            driveAlignedSinceSec = Double.NaN;
             armReadySettleSinceSec = Double.NaN;
             targetController.resetAtTargetDebounce();
             targetController.resetMotionControllers(pose, fieldSpeeds);
@@ -327,6 +348,7 @@ public class AutoScoreCoralCommand extends Command {
         if (!driveAligned) {
           if (targetController.updateAtTargetDebounce(pose, now)) {
             driveAligned = true;
+            driveAlignedSinceSec = now;
             brakeAction.run();
           } else {
             ChassisSpeeds cmdSpeeds = targetController.calculateFieldSpeeds(pose);
@@ -340,7 +362,7 @@ public class AutoScoreCoralCommand extends Command {
         // 3) 机械臂按带滞回的距离/航向窗口安全并行预抬与伸展
         commandParallelArmDuringApproach(pose);
 
-        // 仅当底盘锁轮与伸臂锁存同时持续成立时才计入稳定兜底时长，任一条件退出立即清零。
+        // 仅当底盘锁轮与伸臂锁存同时持续成立时才计入 0.8s 稳定兜底时长，任一条件退出立即清零。
         if (driveAligned && extendLatched) {
           if (Double.isNaN(armReadySettleSinceSec)) {
             armReadySettleSinceSec = now;
@@ -355,6 +377,15 @@ public class AutoScoreCoralCommand extends Command {
         if (driveAligned && extendLatched && (armReady || fallbackReady)) {
           armReadyByFallback = fallbackReady;
           enterEjecting(now);
+        } else if (driveAligned
+            && !Double.isNaN(driveAlignedSinceSec)
+            && (now - driveAlignedSinceSec)
+                >= AutoScoreCoralCommandConstants.ALIGNED_ARM_READY_TIMEOUT_SEC) {
+          // 锁轮后等待机械臂到位超过独立超时（如 Wrist 卡死在 122°），禁止出料、交还手控并安全收臂。
+          armReadyTimedOut = true;
+          armReadyTimeoutReason = getEjectBlockReason();
+          manualDriveAction.run();
+          enterStowExtension(now);
         }
       }
 
@@ -362,6 +393,10 @@ public class AutoScoreCoralCommand extends Command {
         if (!triggerHeld || canceled || (now - stateEnteredTimeSec >= autoEjectDurationSec)) {
           manualDriveAction.run();
           enterStowExtension(now);
+          break;
+        }
+        if (!extension.hasValidPositionFeedback()) {
+          abortOnExtensionFeedbackLoss();
           break;
         }
         if (pivot.checkStallTimeout(now)) {
@@ -381,7 +416,11 @@ public class AutoScoreCoralCommand extends Command {
           restartApproachSession(now, pose, fieldSpeeds);
           break;
         }
-        extension.setMeters(ScoreCoralCommandConstants.STOW_EXTENSION_METERS);
+        if (pivot.checkStallTimeout(now)) {
+          abortOnPivotStall();
+          break;
+        }
+        commandRetractExtensionOnly();
         armStage = "STOW_EXTENSION";
         if (extension.isSafeToPivot()) {
           enterStowArm(now);
@@ -478,6 +517,18 @@ public class AutoScoreCoralCommand extends Command {
     return extensionRetractAborted;
   }
 
+  public boolean isTagLostAborted() {
+    return tagLostAborted;
+  }
+
+  public boolean isArmReadyTimedOut() {
+    return armReadyTimedOut;
+  }
+
+  public String getArmReadyTimeoutReason() {
+    return armReadyTimeoutReason;
+  }
+
   // ---------- 机械臂分阶段并行联动、滞回与安全护栏 ----------
 
   /** 启动或从收回阶段重触发一轮全自动放球：重新锁存 L2/L3 档位并按伸臂安全状态切入起始态。 */
@@ -486,9 +537,15 @@ public class AutoScoreCoralCommand extends Command {
     cycleStartTimeSec = now;
     stateEnteredTimeSec = now;
     driveAligned = false;
+    driveAlignedSinceSec = Double.NaN;
     armReadySettleSinceSec = Double.NaN;
+    retractHoldPivotDeg = Double.NaN;
+    retractHoldWristDeg = Double.NaN;
     extendLatched = false;
     armReadyByFallback = false;
+    tagLostAborted = false;
+    armReadyTimedOut = false;
+    armReadyTimeoutReason = "NONE";
     stowExtensionTimedOut = false;
     extensionRetractAborted = false;
     stowArmTimedOut = false;
@@ -499,11 +556,9 @@ public class AutoScoreCoralCommand extends Command {
 
     targetController.resetSession(pose, fieldSpeeds);
 
-    // 伸臂态（如刚从手动 L4/L3 或未缩完的 STOW 切入）必须先缩回安全阈值，绝不带长臂翻转 Pivot。
+    // 伸臂态（如刚从手动 L4/L3 抢占切入或 Extension 反馈无效）必须先接管三轴原地保姿缩臂，绝不带长臂继续追旧目标。
     if (!extension.isSafeToPivot()) {
-      state = State.RETRACT_BEFORE_APPROACH;
-      armStage = "RETRACT_BEFORE_APPROACH";
-      extension.retract();
+      enterRetractBeforeApproach(now);
     } else {
       state = State.WAIT_FOR_TAG;
       if (targetController.updateTarget(
@@ -513,13 +568,27 @@ public class AutoScoreCoralCommand extends Command {
     }
   }
 
+  private void enterRetractBeforeApproach(double now) {
+    stateEnteredTimeSec = now;
+    pivot.resetStallTimer();
+    captureRetractHoldAngles();
+    state = State.RETRACT_BEFORE_APPROACH;
+    armStage = "RETRACT_BEFORE_APPROACH";
+    commandRetractExtensionOnly();
+  }
+
   private void commandParallelArmDuringApproach(Pose2d pose) {
-    // 双重防撞护栏：尚未进入伸臂锁存态时，若伸缩臂仍伸在安全阈值外，先缩回再允许转 Pivot。
+    // 双重防撞护栏：尚未进入伸臂锁存态时，若伸缩臂仍伸在安全阈值外，先接管两轴并缩回再允许转 Pivot。
     if (!extendLatched && !extension.isSafeToPivot()) {
-      extension.retract();
+      if (Double.isNaN(retractHoldPivotDeg)) {
+        captureRetractHoldAngles();
+      }
+      commandRetractExtensionOnly();
       armStage = "RETRACT_BEFORE_PIVOT";
       return;
     }
+    retractHoldPivotDeg = Double.NaN;
+    retractHoldWristDeg = Double.NaN;
 
     double distToTarget = targetController.getPositionErrorMeters(pose);
     double angleErrorDeg = Math.abs(targetController.getAngleErrorDegrees(pose));
@@ -580,18 +649,24 @@ public class AutoScoreCoralCommand extends Command {
   private void enterStowExtension(double now) {
     stopRollers();
     extendLatched = false;
+    driveAligned = false;
+    driveAlignedSinceSec = Double.NaN;
     armReadySettleSinceSec = Double.NaN;
     stowExtensionTimedOut = false;
     extensionRetractAborted = false;
     stateEnteredTimeSec = now;
+    pivot.resetStallTimer();
+    captureRetractHoldAngles();
     armStage = "STOW_EXTENSION";
-    extension.setMeters(ScoreCoralCommandConstants.STOW_EXTENSION_METERS);
+    commandRetractExtensionOnly();
     state = State.STOW_EXTENSION;
   }
 
   private void enterStowArm(double now) {
     stateEnteredTimeSec = now;
     pivot.resetStallTimer();
+    retractHoldPivotDeg = Double.NaN;
+    retractHoldWristDeg = Double.NaN;
     armStage = "STOW_ARM";
     commandStowArmPose();
     state = State.STOW_ARM;
@@ -600,10 +675,50 @@ public class AutoScoreCoralCommand extends Command {
   private void abortOnPivotStall() {
     stopRollers();
     manualDriveAction.run();
+    extendLatched = false;
     pivotStallAborted = true;
+    // 故障退出时三轴同步切入 Brake 停机，彻底撤销 Extension 伸出请求与 Wrist 原闭环目标。
     pivot.stopForStall();
+    extension.stop();
+    wrist.stop();
     armStage = "PIVOT_STALL_ABORT";
     state = State.DONE;
+  }
+
+  private void abortOnExtensionFeedbackLoss() {
+    stopRollers();
+    manualDriveAction.run();
+    extendLatched = false;
+    extensionRetractAborted = true;
+    captureRetractHoldAngles();
+    commandRetractExtensionOnly();
+    armStage = "EXTENSION_FEEDBACK_LOSS";
+    state = State.DONE;
+  }
+
+  /** 切入缩臂阶段时锁存一次当前 Pivot/Wrist 角度，防止上一条被抢占命令的硬件锁存目标继续甩臂。 */
+  private void captureRetractHoldAngles() {
+    retractHoldPivotDeg = pivot.isConnected() ? pivot.getAngleDegrees() : Double.NaN;
+    retractHoldWristDeg = wrist.isConnected() ? wrist.getAngleDegrees() : Double.NaN;
+  }
+
+  /** 缩臂期安全输出：仅在反馈有效时收 Extension（失联则停机），同时主动接管 Pivot/Wrist 维持当前姿态。 */
+  private void commandRetractExtensionOnly() {
+    if (extension.hasValidPositionFeedback()) {
+      extension.retract();
+    } else {
+      extension.stop();
+    }
+    if (!Double.isNaN(retractHoldPivotDeg) && pivot.isConnected()) {
+      pivot.setAngle(retractHoldPivotDeg);
+    } else {
+      pivot.stop();
+    }
+    if (!Double.isNaN(retractHoldWristDeg) && wrist.isConnected()) {
+      wrist.setAngle(retractHoldWristDeg);
+    } else {
+      wrist.stop();
+    }
   }
 
   private void commandTargetArmPose() {
@@ -715,6 +830,9 @@ public class AutoScoreCoralCommand extends Command {
     Logger.recordOutput("AutoScore/ArmReady", isAtTargetArmPose());
     Logger.recordOutput("AutoScore/ArmReadyByFallback", armReadyByFallback);
     Logger.recordOutput("AutoScore/EjectBlockReason", getEjectBlockReason());
+    Logger.recordOutput("AutoScore/TagLostAborted", tagLostAborted);
+    Logger.recordOutput("AutoScore/ArmReadyTimedOut", armReadyTimedOut);
+    Logger.recordOutput("AutoScore/ArmReadyTimeoutReason", armReadyTimeoutReason);
     Logger.recordOutput("AutoScore/StowExtensionTimedOut", stowExtensionTimedOut);
     Logger.recordOutput("AutoScore/ExtensionRetractAborted", extensionRetractAborted);
     Logger.recordOutput("AutoScore/StowArmTimedOut", stowArmTimedOut);
